@@ -342,6 +342,7 @@ typedef struct {
     size_t              rxBytes;
     uint8_t             flags;
     uint32_t            opt_gen;     /* pool: template option generation this conn carries */
+    uint32_t            subscribe_depth; /* subscribe loops reading this conn: it must outlive them */
 } RedisSock;
 /* }}} */
 
