@@ -112,6 +112,8 @@ PHP_REDIS_API RedisSock* redis_sock_create(char *host, int host_len, int port, d
 PHP_REDIS_API int redis_sock_configure(RedisSock *redis_sock, HashTable *opts);
 PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock);
 PHP_REDIS_API int redis_sock_server_open(RedisSock *redis_sock);
+/* SELECT redis_sock->dbNumber on an open connection; 0 on success, -1 on failure. */
+PHP_REDIS_API int redis_select_db(RedisSock *redis_sock);
 PHP_REDIS_API int redis_sock_auth(RedisSock *redis_sock);
 PHP_REDIS_API char *redis_sock_auth_cmd(RedisSock *redis_sock, int *cmdlen);
 PHP_REDIS_API void redis_sock_set_auth(RedisSock *redis_sock, zend_string *user, zend_string *pass);

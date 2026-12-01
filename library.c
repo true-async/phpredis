@@ -169,7 +169,7 @@ static int redis_sock_response_ok(RedisSock *redis_sock, char *buf, int buf_size
 }
 
 /* Helper to select the proper DB number */
-static int redis_select_db(RedisSock *redis_sock) {
+PHP_REDIS_API int redis_select_db(RedisSock *redis_sock) {
     char response[4096];
     smart_string cmd = {0};
 
@@ -591,6 +591,7 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
     }
 
     redis_sock->subs[i] = subs;
+    redis_sock->subscribe_depth++;
     /* Multibulk response, {[pattern], type, channel, payload } */
     while (redis_sock->subs[i]) {
         zval z_ret, z_args[4], *z_type, *z_chan, *z_pat = NULL, *z_data;
@@ -670,6 +671,7 @@ PHP_REDIS_API int redis_subscribe_response(INTERNAL_FUNCTION_PARAMETERS,
         zval_ptr_dtor_nogc(&z_resp);
     }
 
+    redis_sock->subscribe_depth--;
     RETVAL_TRUE;
     return SUCCESS;
 
@@ -678,7 +680,11 @@ error:
     efree(sctx);
     zend_hash_destroy(subs);
     efree(subs);
+    zval_ptr_dtor_nogc(&z_resp);
+    RETVAL_FALSE;
+    return FAILURE;
 failure:
+    redis_sock->subscribe_depth--;
     zval_ptr_dtor_nogc(&z_resp);
     RETVAL_FALSE;
     return FAILURE;

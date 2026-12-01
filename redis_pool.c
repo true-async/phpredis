@@ -41,6 +41,8 @@ typedef struct {
 	RedisSock   *conn;                  /* checked-out conn, NULL if released */
 	zend_ulong   coro_key;             /* key in pool->bindings */
 	bool         has_coro_callback;    /* registered with the coroutine event */
+	bool         db_pending;           /* a dead conn was on wanted_db; the next conn must SELECT it */
+	long         wanted_db;            /* meaningful only while db_pending */
 } redis_pool_binding_t;
 
 /*
@@ -190,11 +192,14 @@ static bool redis_pool_sock_subscribed(const RedisSock *sock)
 }
 
 /* A connection must stay pinned to its coroutine while stateful: mid
- * MULTI/PIPELINE, WATCH active, subscribed, or moved off the default DB. */
+ * MULTI/PIPELINE, WATCH active, subscribed, or moved off the default DB.
+ * A subscribe loop pins it even after an unsubscribe() from its callback
+ * cleared subs[]: the loop reads the RedisSock again once the callback returns. */
 static bool redis_conn_is_pinned(const redis_async_pool *rp, const RedisSock *sock)
 {
 	return !IS_ATOMIC(sock)
 		|| sock->watching
+		|| sock->subscribe_depth > 0
 		|| redis_pool_sock_subscribed(sock)
 		|| sock->dbNumber != rp->db_default;
 }
@@ -709,9 +714,10 @@ bool redis_pool_should_mux(redis_object *redis)
 	}
 
 	/* Skip mux while the coroutine holds a pinned checkout connection
-	 * (mid MULTI/WATCH/SUBSCRIBE) — that sequence stays on its private conn. */
+	 * (mid MULTI/WATCH/SUBSCRIBE) — that sequence stays on its private conn —
+	 * or still owes a SELECT to a replacement: lanes sit on the default DB. */
 	const redis_pool_binding_t *binding = redis_pool_current_binding(rp);
-	return binding == NULL || binding->conn == NULL;
+	return binding == NULL || (binding->conn == NULL && !binding->db_pending);
 }
 
 void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
@@ -1039,6 +1045,51 @@ void redis_pool_destroy(redis_object *redis)
 	redis->pool = NULL;
 }
 
+/* A link whose socket is gone: a failed command, a lost connection, or close().
+ * Its MULTI/WATCH state died with the socket, so it pins nothing any more. */
+static bool redis_pool_conn_is_dead(const RedisSock *sock)
+{
+	return sock->stream == NULL || sock->status == REDIS_SOCK_STATUS_FAILED;
+}
+
+/* Return a dead link to the pool, which destroys it in before_release. The DB
+ * the coroutine had selected on it is kept in the binding until a replacement
+ * has selected it, so a failed acquire cannot move the coroutine to db_default. */
+static void redis_pool_drop_dead_conn(redis_async_pool *rp, redis_pool_binding_t *binding)
+{
+	if (binding->conn->dbNumber != rp->db_default) {
+		binding->db_pending = true;
+		binding->wanted_db = binding->conn->dbNumber;
+	}
+
+	zval conn_zval;
+	ZVAL_PTR(&conn_zval, binding->conn);
+	binding->conn = NULL;
+	ZEND_ASYNC_POOL_RELEASE(rp->async_pool, &conn_zval);
+}
+
+/* SELECT the DB a dead link was on. On failure the link is marked dead, still
+ * carrying the wanted DB, so the next command drops it and tries again. */
+static int redis_pool_reselect_db(redis_pool_binding_t *binding, int no_throw)
+{
+	RedisSock *sock = binding->conn;
+	sock->dbNumber = binding->wanted_db;
+
+	if (redis_select_db(sock) == 0) {
+		binding->db_pending = false;
+		return SUCCESS;
+	}
+
+	redis_sock_disconnect(sock, 1, 1);
+	sock->status = REDIS_SOCK_STATUS_FAILED;
+
+	if (!no_throw && !EG(exception)) {
+		REDIS_THROW_EXCEPTION("SELECT failed while reconnecting", 0);
+	}
+
+	return FAILURE;
+}
+
 RedisSock *redis_pool_acquire_conn(redis_object *redis, int no_throw)
 {
 	redis_async_pool *rp = redis->pool;
@@ -1048,10 +1099,24 @@ RedisSock *redis_pool_acquire_conn(redis_object *redis, int no_throw)
 	redis_pool_binding_t *binding = zend_hash_index_find_ptr(rp->bindings, coro_key);
 
 	if (binding != NULL) {
-		/* Reuse the connection already checked out for this coroutine. */
+		/* Reuse the connection already checked out for this coroutine. A dead
+		 * one stays for no_throw callers (close(), getters: no I/O there) and
+		 * while a subscribe loop up the stack still reads it. */
 		if (EXPECTED(binding->conn != NULL)) {
-			redis_pool_sync_opts(rp, binding->conn);
-			return binding->conn;
+			if (EXPECTED(!redis_pool_conn_is_dead(binding->conn))
+				|| no_throw || binding->conn->subscribe_depth > 0) {
+				redis_pool_sync_opts(rp, binding->conn);
+				return binding->conn;
+			}
+
+			/* The command that killed the link has already reported it; give the
+			 * slot back first, so a pool at max can hand out the replacement. */
+			redis_pool_drop_dead_conn(rp, binding);
+		}
+
+		/* A replacement would owe a SELECT, which is I/O no_throw callers do not do. */
+		if (UNEXPECTED(binding->db_pending) && no_throw) {
+			return NULL;
 		}
 
 		zval resource;
@@ -1064,6 +1129,10 @@ RedisSock *redis_pool_acquire_conn(redis_object *redis, int no_throw)
 
 		binding->conn = Z_PTR(resource);
 		redis_pool_sync_opts(rp, binding->conn);
+
+		if (UNEXPECTED(binding->db_pending) && redis_pool_reselect_db(binding, no_throw) != SUCCESS) {
+			return NULL;
+		}
 
 		return binding->conn;
 	}
