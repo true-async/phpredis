@@ -15,8 +15,9 @@ best of both worlds.
   (`report_memleaks`: N=3..64 concurrency, cancellation, mux+checkout coexist,
   connect failure — all zero leaks) and covered by `.phpt` (101–107). A single
   combined READABLE|WRITABLE poll handle per lane with non-blocking `send`/`recv`
-  drives the pump. v0 caveats: plain TCP only (no SSL on the lane) and no
-  mid-flight broken-lane recovery (§9b). See §5.
+  drives the pump. v0 caveats: plain TCP only (no SSL on the lane), and a
+  dropped lane is reconnected lazily by the next command that picks it (§9b).
+  See §5.
 
 ---
 
@@ -443,10 +444,11 @@ queue. The reactor callback (`redis_mux_io`) owns every `send`/`recv`.
 
 A lane dropped mid-flight (`recv` returns 0 / hard error) is killed
 (`redis_mux_lane_kill`): the poll is stopped, every still-pending sender is woken
-to throw (waiters stay queued, freed at pool destroy), the socket is closed and
-`sock` set to `NULL` (the lane is now dead and skipped by `redis_mux_pick`).
-Recovery of a dropped lane is out of scope for v0 — failures surface as
-exceptions, never as a hang.
+to throw "Connection lost" (each frees its own waiter), the FIFO and both buffers
+are emptied, and the socket is closed. The lane is now dead; its `RedisSock`
+stays, without a stream, for senders that parse a reply delivered before the
+drop. `redis_mux_pick` reconnects a dead lane on a later command (§9b) —
+failures surface as exceptions, never as a hang.
 
 ---
 
@@ -517,7 +519,8 @@ pool, released on destroy.
       ordering, stateful fallback, checkout coexist, cancellation, large frames,
       construct fail-fast, command routing.
 - [ ] Backpressure: bounded FIFO + out-buffer high-water park the producer (§9b).
-- [ ] Mid-flight broken-lane recovery + TLS on lanes (§9b).
+- [x] Broken-lane recovery: lazy reconnect on pick (§9b).
+- [ ] TLS on lanes (§9b).
 
 ---
 
@@ -591,10 +594,12 @@ multiplex path ships or as profiling dictates:
 
 5. **Plain TCP only.** The pump reads via raw `recv(MSG_DONTWAIT)`, bypassing the
    stream filters — TLS on a mux lane is not supported in v0.
-6. **Broken-lane recovery mid-flight.** A dropped lane is killed and its pending
-   commands fail (§5.7) — correct, but not *recovered*: the lane stays dead until
-   the pool is destroyed. A future version should reconnect it (off the command
-   path) and fall back to checkout meanwhile (§5.5).
+6. **Broken-lane recovery is lazy.** A dropped lane is killed and its pending
+   commands fail with "Connection lost" (§5.7). The next command that picks the
+   lane reconnects it, suspending for the connect; one dead lane per pick, and a
+   lane whose reconnect failed waits 1 s before the next attempt. A lane that
+   drops while idle is noticed only by the next command written to it, which
+   fails: READABLE is armed only while replies are pending.
 
 ---
 
