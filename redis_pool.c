@@ -21,6 +21,7 @@
 #include "library.h"
 #include "redis_pool.h"
 #include "Zend/zend_async_API.h"
+#include "Zend/zend_hrtime.h"
 #include "zend_exceptions.h"
 #include "php_streams.h"
 #include "php_network.h"
@@ -29,6 +30,16 @@
 #endif
 
 extern zend_class_entry *redis_exception_ce;
+
+/* Lanes write with send(): a peer that closed must not raise SIGPIPE in SAPIs
+ * that do not ignore it. Platforms without the flag do not raise it there. */
+#ifndef MSG_NOSIGNAL
+# define MSG_NOSIGNAL 0
+#endif
+
+/* A lane whose reconnect failed is not tried again before this, so a Redis that
+ * is down costs one connect attempt per lane per interval, not one per command. */
+#define REDIS_MUX_RETRY_INTERVAL_NS ((zend_hrtime_t)1000 * 1000 * 1000)
 
 /*
  * Long-lived association between a pool and a coroutine. Created once on first
@@ -52,17 +63,25 @@ typedef struct _redis_mux_waiter {
 	zend_future_t            *future;   /* awaitable (holds a ref); resolved with the framed reply */
 	struct _redis_mux_waiter *next;
 	bool                      abandoned;/* sender gone (cancelled): pump discards the reply */
-	bool                      lane_failed;/* lane connection dropped: sender wakes and throws */
+	bool                      detached; /* left the FIFO with its future completed: from
+	                                       here on the sender alone owns the node and the
+	                                       future's ref, whatever woke it */
+	bool                      lane_failed;/* detached because the lane dropped: sender throws */
 } redis_mux_waiter_t;
 
 /*
  * One multiplex lane: a shared physical connection carrying many coroutines'
  * stateless commands with an in-order pending-reply FIFO. Opened eagerly at pool
- * construction; sock == NULL marks a lane whose connection has dropped (dead).
+ * construction. A lane whose connection dropped is dead until a command picks it
+ * again and reconnects it; its RedisSock stays allocated, without a stream, for
+ * senders that still have to parse a reply delivered before the drop.
  */
 typedef struct _redis_mux {
 	redis_async_pool *pool;             /* owning pool (lane context for the pump) */
-	RedisSock        *sock;             /* shared physical connection */
+	RedisSock        *sock;             /* shared physical connection; never NULL */
+	bool              dead;             /* connection dropped; reconnected on pick */
+	bool              connecting;       /* a picker is parked reconnecting it; others skip it */
+	zend_hrtime_t     retry_at;         /* earliest reconnect attempt after a failed one, ns */
 	php_socket_t      fd;               /* cached socket fd (non-blocking send/recv) */
 	redis_mux_waiter_t *head, *tail;    /* in-flight FIFO; order == reply order */
 	uint32_t          in_flight;        /* pending replies; drives lane selection */
@@ -470,7 +489,7 @@ static void redis_mux_update_poll(redis_mux_t *lane)
 static void redis_mux_flush(redis_mux_t *lane)
 {
 	while (lane->out_buf.len > 0) {
-		const ssize_t n = send(lane->fd, lane->out_buf.c, lane->out_buf.len, MSG_DONTWAIT);
+		const ssize_t n = send(lane->fd, lane->out_buf.c, lane->out_buf.len, MSG_DONTWAIT | MSG_NOSIGNAL);
 		if (n <= 0) {
 			break;   /* EAGAIN/error: retry when the socket is writable again */
 		}
@@ -481,11 +500,12 @@ static void redis_mux_flush(redis_mux_t *lane)
 	}
 }
 
-/* A lane's connection dropped (peer close or hard error). Recovery is out of
- * scope for v0 (fail-fast): stop the poll, fail every still-pending sender so it
- * wakes and throws (the waiters stay in the FIFO and are freed at pool destroy —
- * the lane outlives them), and drop the dead connection. The lane struct itself
- * is kept (sock == NULL marks it dead) until the pool is destroyed. */
+/* A lane's connection dropped (peer close or hard error): stop the poll, fail
+ * every still-pending sender so it wakes and throws, and close the socket. The
+ * lane is left empty (no waiters, no buffered bytes) so a reconnect starts with
+ * a FIFO that matches the new wire: a byte or waiter left over would shift
+ * every later reply by one. The RedisSock stays for senders that already got a
+ * reply and parse it after this. */
 static void redis_mux_lane_kill(redis_mux_t *lane)
 {
 	if (lane->armed != 0) {
@@ -493,19 +513,34 @@ static void redis_mux_lane_kill(redis_mux_t *lane)
 		lane->armed = 0;
 	}
 
-	for (redis_mux_waiter_t *w = lane->head; w != NULL; w = w->next) {
+	redis_mux_waiter_t *w = lane->head;
+	while (w != NULL) {
+		redis_mux_waiter_t *next = w->next;
+
 		if (w->abandoned) {
-			continue;   /* sender already gone; freed at destroy */
+			/* The sender is gone; nobody else holds this node. */
+			ZEND_ASYNC_EVENT_RELEASE(&w->future->event);
+			efree(w);
+		} else {
+			zval nul;
+			ZVAL_NULL(&nul);
+			w->lane_failed = true;
+			w->detached = true;
+			w->next = NULL;
+			ZEND_FUTURE_COMPLETE(w->future, &nul);
 		}
 
-		zval nul;
-		ZVAL_NULL(&nul);
-		w->lane_failed = true;
-		ZEND_FUTURE_COMPLETE(w->future, &nul);   /* wake sender; it throws */
+		w = next;
 	}
 
-	redis_pool_free_conn(lane->sock);
-	lane->sock = NULL;
+	lane->head = NULL;
+	lane->tail = NULL;
+	lane->in_flight = 0;
+	lane->out_buf.len = 0;
+	lane->in_buf.len = 0;
+
+	redis_sock_disconnect(lane->sock, 1, 1);
+	lane->dead = true;
 	lane->fd = -1;
 }
 
@@ -548,16 +583,19 @@ static bool redis_mux_drain(redis_mux_t *lane)
 		lane->in_flight--;
 
 		/* Deliver the reply unless the sender was cancelled; either way the
-		 * bytes are consumed in order so the stream stays in sync. */
+		 * bytes are consumed in order so the stream stays in sync. A delivered
+		 * node is the sender's to free: it may still be queued to resume, and a
+		 * cancellation landing before it runs must find the node alive. */
 		if (!w->abandoned) {
 			zval frame;
 			ZVAL_STR(&frame, zend_string_init(lane->in_buf.c + off, flen, 0));
+			w->detached = true;
 			ZEND_FUTURE_COMPLETE(w->future, &frame);
 			zval_ptr_dtor(&frame);
+		} else {
+			ZEND_ASYNC_EVENT_RELEASE(&w->future->event);   /* the waiter's future ref */
+			efree(w);
 		}
-
-		ZEND_ASYNC_EVENT_RELEASE(&w->future->event);   /* the waiter's future ref */
-		efree(w);
 
 		off += flen;
 	}
@@ -602,6 +640,28 @@ static void redis_mux_io(zend_async_event_t *event, zend_async_event_callback_t 
  * at pool construction — the only place a connect may block/suspend — so the
  * command path never opens a lane (and never suspends to connect). Returns NULL
  * on failure; the constructor then fails fast. */
+/* Bind a lane to an opened connection: its fd and a fresh poll event wired to
+ * the I/O callback (armed on demand). A poll event is tied to one fd, so a
+ * reconnected lane gets a new one. Returns false if the event cannot be made. */
+static bool redis_mux_lane_attach(redis_mux_t *lane, RedisSock *sock)
+{
+	lane->sock = sock;
+	lane->fd = redis_mux_fd(sock);
+	lane->armed = 0;
+
+	zend_async_poll_event_t *ev =
+		ZEND_ASYNC_NEW_SOCKET_EVENT_EX(lane->fd, ASYNC_READABLE, sizeof(redis_mux_t *));
+	if (ev == NULL) {
+		return false;
+	}
+
+	*(redis_mux_t **)((char *)&ev->base + ev->base.extra_offset) = lane;
+	ev->base.add_callback(&ev->base, ZEND_ASYNC_EVENT_CALLBACK(redis_mux_io));
+	lane->poll_ev = ev;
+
+	return true;
+}
+
 static redis_mux_t *redis_mux_lane_open(redis_async_pool *rp)
 {
 	RedisSock *sock = redis_pool_connect(rp);
@@ -611,39 +671,116 @@ static redis_mux_t *redis_mux_lane_open(redis_async_pool *rp)
 
 	redis_mux_t *lane = ecalloc(1, sizeof(*lane));
 	lane->pool = rp;
-	lane->sock = sock;
-	lane->fd = redis_mux_fd(sock);
 
-	zend_async_poll_event_t *ev =
-		ZEND_ASYNC_NEW_SOCKET_EVENT_EX(lane->fd, ASYNC_READABLE, sizeof(redis_mux_t *));
-	if (ev == NULL) {
+	if (!redis_mux_lane_attach(lane, sock)) {
 		redis_mux_lane_free(lane);
 		return NULL;
 	}
 
-	*(redis_mux_t **)((char *)&ev->base + ev->base.extra_offset) = lane;
-	ev->base.add_callback(&ev->base, ZEND_ASYNC_EVENT_CALLBACK(redis_mux_io));
-	lane->poll_ev = ev;   /* armed lazily via redis_mux_update_poll */
-
 	return lane;
 }
 
-/* Pick the live lane with the fewest in-flight replies. Dead lanes (a dropped
- * connection, sock == NULL) are skipped; NULL means every lane is dead. */
+/* True if the exception is a cancellation or wraps one: a read interrupted by
+ * cancelling the coroutine surfaces as a RedisException whose previous is it. */
+static bool redis_pool_exception_is_cancellation(zend_object *ex)
+{
+	while (ex != NULL) {
+		if (instanceof_function(ex->ce, zend_ce_cancellation)) {
+			return true;
+		}
+
+		zval rv;
+		zval *previous = zend_read_property_ex(zend_get_exception_base(ex), ex,
+			ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
+		ex = Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
+	}
+
+	return false;
+}
+
+/* Reconnect a dead lane. The connect suspends the calling coroutine, so the
+ * lane is marked connecting for the duration: a concurrent picker skips it
+ * instead of opening a second socket for it. Returns false on failure, which
+ * holds the lane back for REDIS_MUX_RETRY_INTERVAL_NS. */
+static bool redis_mux_lane_reconnect(redis_async_pool *rp, redis_mux_t *lane)
+{
+	/* The old event was only stopped by kill (inside its own callback); this
+	 * runs outside it, so it can be disposed now, before the new socket may
+	 * reuse the old fd number. */
+	if (lane->poll_ev != NULL) {
+		lane->poll_ev->base.dispose(&lane->poll_ev->base);
+		lane->poll_ev = NULL;
+	}
+
+	lane->connecting = true;
+	RedisSock *sock = redis_pool_connect(rp);
+	lane->connecting = false;
+
+	if (sock == NULL) {
+		/* A cancelled caller says nothing about Redis: leave the lane due. */
+		if (!redis_pool_exception_is_cancellation(EG(exception))) {
+			lane->retry_at = zend_hrtime() + REDIS_MUX_RETRY_INTERVAL_NS;
+		}
+		return false;
+	}
+
+	redis_pool_free_conn(lane->sock);
+
+	if (!redis_mux_lane_attach(lane, sock)) {
+		/* Keep a disconnected sock on the lane: it must never be NULL. */
+		redis_sock_disconnect(sock, 1, 1);
+		lane->retry_at = zend_hrtime() + REDIS_MUX_RETRY_INTERVAL_NS;
+		return false;
+	}
+
+	lane->dead = false;
+	return true;
+}
+
+/* Pick the live lane with the fewest in-flight replies. A dead lane is
+ * reconnected first, at most one per pick and only once its retry time has
+ * come; a lane another coroutine is reconnecting is skipped. NULL means no
+ * lane is connected. */
 static redis_mux_t *redis_mux_pick(redis_async_pool *rp)
 {
 	redis_mux_t *best = NULL;
+	redis_mux_t *revive = NULL;
+	const zend_hrtime_t now = zend_hrtime();
 
 	for (uint32_t i = 0; i < rp->lane_count; i++) {
 		redis_mux_t *l = rp->lanes[i];
-		if (l == NULL || l->sock == NULL) {
+		if (l == NULL || l->connecting) {
 			continue;
 		}
+
+		if (l->dead) {
+			if (revive == NULL && now >= l->retry_at) {
+				revive = l;
+			}
+			continue;
+		}
+
 		if (best == NULL || l->in_flight < best->in_flight) {
 			best = l;
 		}
 	}
 
+	if (revive == NULL) {
+		return best;
+	}
+
+	if (redis_mux_lane_reconnect(rp, revive)) {
+		return revive;
+	}
+
+	/* The connect suspended: the caller may have been cancelled, and `best`
+	 * may have dropped meanwhile. */
+	if (redis_pool_exception_is_cancellation(EG(exception)) || best == NULL || best->dead) {
+		return NULL;
+	}
+
+	/* A handshake error (AUTH/SELECT read failure) concerns the dead lane only. */
+	zend_clear_exception();
 	return best;
 }
 
@@ -720,7 +857,12 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 	redis_async_pool *rp = redis->pool;
 	redis_mux_t *lane = redis_mux_pick(rp);
 	if (UNEXPECTED(lane == NULL)) {
-		REDIS_THROW_EXCEPTION("Redis pool: multiplex lane unavailable", 0);
+		/* "Connection lost" is the phrase clients such as Laravel match to
+		 * treat the error as a lost connection; a handshake error from the
+		 * reconnect becomes its previous. */
+		if (!redis_pool_exception_is_cancellation(EG(exception))) {
+			REDIS_THROW_EXCEPTION("Connection lost: no Redis pool multiplex lane is connected", 0);
+		}
 		efree(cmd);
 		RETURN_FALSE;
 	}
@@ -729,9 +871,9 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 	 * the lane's: both must be on the same generation. */
 	redis_pool_sync_opts(rp, lane->sock);
 
-	/* The future's single ref belongs to the waiter; the pump releases it after
-	 * delivering or discarding the reply (or pool destroy does, for a dead lane).
-	 * resume_when borrows it for the await. */
+	/* The future's single ref belongs to the waiter: the pump or kill releases it
+	 * for an abandoned waiter, the sender for a detached one, pool destroy for
+	 * whatever is still queued. resume_when borrows it for the await. */
 	zend_future_t *future = ZEND_ASYNC_NEW_FUTURE(false);
 
 	redis_mux_waiter_t *w = ecalloc(1, sizeof(*w));
@@ -752,19 +894,25 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 	efree(cmd);
 	redis_mux_update_poll(lane);
 
-	if (!redis_mux_await(lane, future, resp_cb, ctx, INTERNAL_FUNCTION_PARAM_PASSTHRU)) {
-		if (w->lane_failed) {
-			/* The lane's connection dropped while we were parked (the pump resolved
-			 * the future and killed the lane). The waiter stays queued and is freed
-			 * at pool destroy; surface the failure. */
-			REDIS_THROW_EXCEPTION("Redis pool: multiplex lane connection lost", 0);
-			RETURN_FALSE;
-		}
+	const bool delivered = redis_mux_await(lane, future, resp_cb, ctx, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 
-		/* Sender cancelled before the reply arrived: the waiter is still queued.
-		 * Abandon it so the pump discards the reply (in order) and frees it.
+	if (!w->detached) {
+		/* Cancelled before the reply arrived: the waiter is still queued. Abandon
+		 * it so the pump discards the reply (in order) and frees it.
 		 * EG(exception) (the cancellation) propagates. */
 		w->abandoned = true;
+		return;
+	}
+
+	/* The pump or kill took the waiter off the FIFO: the node and the future's
+	 * ref are ours, also when a cancellation woke us after the reply came. */
+	const bool lane_failed = w->lane_failed;
+	ZEND_ASYNC_EVENT_RELEASE(&w->future->event);
+	efree(w);
+
+	if (!delivered && lane_failed && EG(exception) == NULL) {
+		REDIS_THROW_EXCEPTION("Connection lost on a Redis pool multiplex lane", 0);
+		RETURN_FALSE;
 	}
 }
 
@@ -957,10 +1105,9 @@ int redis_pool_create(redis_object *redis, HashTable *opts)
 	rp->template_sock = redis->sock;
 	redis->pool = rp;
 
-	/* Pre-open all multiplex lanes here, in the constructor — the one place a
-	 * connect may block/suspend. The command path then never opens (or waits on)
-	 * a lane. Fail fast: any failure tears down the whole pool. Recovery of a lane
-	 * that drops later is out of scope for v0 (see TRUE_ASYNC_POOL.md §9b). */
+	/* Pre-open all multiplex lanes here, in the constructor. Fail fast: any
+	 * failure tears down the whole pool. A lane that drops later is reconnected
+	 * by the next command that picks it (redis_mux_pick). */
 	if (mux > 0) {
 		rp->lane_count = (uint32_t)mux;
 		rp->lanes = ecalloc(rp->lane_count, sizeof(redis_mux_t *));
