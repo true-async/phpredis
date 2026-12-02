@@ -1,5 +1,5 @@
 /* This is a generated file, edit the .stub.php file instead.
- * Stub hash: 3ee3118802fef67d6bd7176f2a72f0568d962c8b */
+ * Stub hash: bdec5f1d204f0eaae36e127f9e221c33ada6f70b */
 
 ZEND_BEGIN_ARG_INFO_EX(arginfo_class_Redis___construct, 0, 0, 0)
 	ZEND_ARG_TYPE_INFO_WITH_DEFAULT_VALUE(0, options, IS_ARRAY, 1, "null")
@@ -1942,6 +1942,13 @@ static zend_class_entry *register_class_Redis(void)
 #else
 	class_entry = zend_register_internal_class_ex(&ce, NULL);
 #endif
+
+	zval const_TRUEASYNC_VERSION_value;
+	zend_string *const_TRUEASYNC_VERSION_value_str = zend_string_init(PHP_REDIS_TRUEASYNC_VERSION, strlen(PHP_REDIS_TRUEASYNC_VERSION), 1);
+	ZVAL_STR(&const_TRUEASYNC_VERSION_value, const_TRUEASYNC_VERSION_value_str);
+	zend_string *const_TRUEASYNC_VERSION_name = zend_string_init_interned("TRUEASYNC_VERSION", sizeof("TRUEASYNC_VERSION") - 1, 1);
+	zend_declare_class_constant_ex(class_entry, const_TRUEASYNC_VERSION_name, &const_TRUEASYNC_VERSION_value, ZEND_ACC_PUBLIC, NULL);
+	zend_string_release(const_TRUEASYNC_VERSION_name);
 
 	zval const_REDIS_NOT_FOUND_value;
 	ZVAL_LONG(&const_REDIS_NOT_FOUND_value, REDIS_NOT_FOUND);

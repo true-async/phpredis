@@ -8,6 +8,15 @@
 
 class Redis {
     /**
+     * Version of the TrueAsync fork of phpredis, such as "0.8.3". phpversion('redis') is
+     * upstream's version and does not change between fork releases.
+     *
+     * @var string
+     * @cvalue PHP_REDIS_TRUEASYNC_VERSION
+     */
+    public const TRUEASYNC_VERSION = UNKNOWN;
+
+    /**
      * Returned by `\Redis::type()` when the key does not exist or has a type
      * we are not familiar with.
      *
