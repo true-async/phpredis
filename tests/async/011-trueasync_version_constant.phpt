@@ -8,7 +8,7 @@ AsyncRedisPoolTest::skipIfNoRedis();
 --FILE--
 <?php
 var_dump(preg_match('/^\d+\.\d+\.\d+$/', Redis::TRUEASYNC_VERSION) === 1);
-var_dump(version_compare(Redis::TRUEASYNC_VERSION, '0.8.3', '>='));
+var_dump(version_compare(Redis::TRUEASYNC_VERSION, '0.8.4', '>='));
 var_dump(Redis::TRUEASYNC_VERSION !== phpversion('redis'));
 ?>
 --EXPECT--
