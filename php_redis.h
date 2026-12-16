@@ -27,7 +27,7 @@
 
 /* Version of the TrueAsync fork, bumped with each fork tag. PHP_REDIS_VERSION stays upstream's,
  * which callers compare against upstream releases; this one lets them tell fork releases apart. */
-#define PHP_REDIS_TRUEASYNC_VERSION "0.8.3"
+#define PHP_REDIS_TRUEASYNC_VERSION "0.8.4"
 
 /* For convenience we store the salt as a printable hex string which requires 2
  * characters per byte + 1 for the NULL terminator */
