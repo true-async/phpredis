@@ -1,5 +1,5 @@
 --TEST--
-Async mux: a dropped lane is reconnected, and a reply delivered just before the drop is still parsed
+Async mux: a dropped idle lane is reconnected before use, and a reply delivered just before the drop is still parsed
 --SKIPIF--
 <?php
 require_once __DIR__ . '/inc/async_redis_pool_test.inc';
@@ -42,6 +42,8 @@ $redis = AsyncRedisPoolTest::poolFactory(max: 4, mux: 1);
 await(spawn(fn () => $redis->set($k, 'v')));
 $admin->client('kill', $laneAddr($redis));
 await(spawn(function () use ($redis, $k, $attempt) {
+    /* The idle lane has no armed poll, so a command picking it first peeks
+     * the socket, notices the peer close and reconnects before sending. */
     $attempt('first get', fn () => $redis->get($k));
     $attempt('second get', fn () => $redis->get($k));
     $attempt('third get', fn () => $redis->get($k));
@@ -131,12 +133,12 @@ echo "Done\n";
 ?>
 --EXPECT--
 -- idle lane killed
-first get: Connection lost on a Redis pool multiplex lane
+first get: 'v'
 second get: 'v'
 third get: 'v'
 -- every lane killed
 lanes: 2
-get 0: Connection lost on a Redis pool multiplex lane
+get 0: true
 get 1: true
 get 2: true
 get 3: true
