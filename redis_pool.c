@@ -36,6 +36,9 @@ extern zend_class_entry *redis_exception_ce;
 #ifndef MSG_NOSIGNAL
 # define MSG_NOSIGNAL 0
 #endif
+#ifndef MSG_PEEK
+# define MSG_PEEK 0x2
+#endif
 
 /* A lane whose reconnect failed is not tried again before this, so a Redis that
  * is down costs one connect attempt per lane per interval, not one per command. */
@@ -72,6 +75,18 @@ typedef struct _redis_mux_waiter {
 } redis_mux_waiter_t;
 
 /*
+ * A picker waiting for a lane that is being reconnected. Each waiter has its
+ * own trigger event; a reconnect attempt wakes every waiter so it can re-scan
+ * the lane array instead of failing because all lanes are momentarily
+ * connecting.
+ */
+typedef struct _redis_mux_wait {
+	zend_async_trigger_event_t *trigger;
+	struct _redis_mux_wait     *next;
+	bool                        queued;
+} redis_mux_wait_t;
+
+/*
  * One multiplex lane: a shared physical connection carrying many coroutines'
  * stateless commands with an in-order pending-reply FIFO. Opened eagerly at pool
  * construction. A lane whose connection dropped is dead until a command picks it
@@ -103,6 +118,8 @@ struct _redis_async_pool {
 	long               db_default;      /* configured DB; drift pins the conn */
 	redis_mux_t      **lanes;           /* mux lanes (opened at construction) */
 	uint32_t           lane_count;      /* number of lanes (== configured mux) */
+	redis_mux_wait_t  *wait_head;       /* pickers parked while every lane is reconnecting */
+	redis_mux_wait_t  *wait_tail;
 	RedisSock         *template_sock;   /* the object's own socket: source of setOption() state */
 	uint32_t           opt_gen;         /* bumped by setOption(); conns re-sync lazily */
 };
@@ -742,51 +759,190 @@ static bool redis_mux_lane_reconnect(redis_async_pool *rp, redis_mux_t *lane)
 	return true;
 }
 
+/* Remove a waiter that is still queued, e.g. because it was cancelled before a
+ * reconnect wakeup. */
+static void redis_mux_wait_remove(redis_async_pool *rp, redis_mux_wait_t *w)
+{
+	if (!w->queued) {
+		return;
+	}
+
+	redis_mux_wait_t *prev = NULL;
+	for (redis_mux_wait_t *cur = rp->wait_head; cur != NULL; prev = cur, cur = cur->next) {
+		if (cur == w) {
+			if (prev != NULL) {
+				prev->next = cur->next;
+			} else {
+				rp->wait_head = cur->next;
+			}
+			if (rp->wait_tail == cur) {
+				rp->wait_tail = prev;
+			}
+			break;
+		}
+	}
+
+	w->queued = false;
+	w->next = NULL;
+}
+
+/* Wake every picker parked on a lane reconnecting; each re-scans the lanes
+ * instead of failing while all of them are momentarily connecting. */
+static void redis_mux_wait_notify(redis_async_pool *rp)
+{
+	redis_mux_wait_t *w = rp->wait_head;
+	rp->wait_head = NULL;
+	rp->wait_tail = NULL;
+
+	while (w != NULL) {
+		redis_mux_wait_t *next = w->next;
+		w->queued = false;
+		w->next = NULL;
+		w->trigger->trigger(w->trigger);
+		w = next;
+	}
+}
+
+/* Park the current coroutine until a reconnect attempt finishes or fails. */
+static bool redis_mux_wait_for_change(redis_async_pool *rp)
+{
+	zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+	zend_async_trigger_event_t *trigger = ZEND_ASYNC_NEW_TRIGGER_EVENT();
+	if (UNEXPECTED(trigger == NULL)) {
+		return false;
+	}
+
+	redis_mux_wait_t *w = ecalloc(1, sizeof(*w));
+	w->trigger = trigger;
+	w->queued = true;
+	if (rp->wait_tail != NULL) {
+		rp->wait_tail->next = w;
+	} else {
+		rp->wait_head = w;
+	}
+	rp->wait_tail = w;
+
+	ZEND_ASYNC_WAKER_NEW(coro);
+	if (UNEXPECTED(EG(exception) != NULL)) {
+		redis_mux_wait_remove(rp, w);
+		trigger->base.dispose(&trigger->base);
+		efree(w);
+		return false;
+	}
+
+	zend_async_resume_when(coro, &trigger->base, false, zend_async_waker_callback_resolve, NULL);
+	ZEND_ASYNC_SUSPEND();
+	zend_async_waker_clean(coro);
+
+	if (w->queued) {
+		redis_mux_wait_remove(rp, w);
+	}
+	trigger->base.dispose(&trigger->base);
+	efree(w);
+
+	return EG(exception) == NULL;
+}
+
+/* An idle lane has no armed poll, so a peer close would otherwise be noticed
+ * only after the next command was written to it. Peek once before handing an
+ * idle lane a command: a readable socket with no pending replies that returns
+ * EOF (or a hard error) is a dropped connection and is reconnected first. */
+static bool redis_mux_lane_idle_and_closed(redis_mux_t *lane)
+{
+	if (lane->fd < 0) {
+		return true;
+	}
+	if (lane->in_flight > 0 || lane->out_buf.len > 0 || lane->armed != 0) {
+		return false;
+	}
+
+	char byte;
+	ssize_t n = recv(lane->fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+	if (n == 0) {
+		return true;
+	}
+	if (n < 0 && !REDIS_WOULD_BLOCK()) {
+		return true;
+	}
+
+	return false;
+}
+
 /* Pick the live lane with the fewest in-flight replies. A dead lane is
  * reconnected first, at most one per pick and only once its retry time has
- * come; a lane another coroutine is reconnecting is skipped. NULL means no
- * lane is connected. */
+ * come; a lane another coroutine is reconnecting is skipped, and if every lane
+ * is reconnecting the caller waits for one attempt to finish rather than
+ * failing with "no multiplex lane is connected". NULL means no lane is
+ * connected and none is being reconnected. */
 static redis_mux_t *redis_mux_pick(redis_async_pool *rp)
 {
-	redis_mux_t *best = NULL;
-	redis_mux_t *revive = NULL;
-	const zend_hrtime_t now = zend_hrtime();
+	for (;;) {
+		redis_mux_t *best = NULL;
+		redis_mux_t *revive = NULL;
+		bool connecting = false;
+		const zend_hrtime_t now = zend_hrtime();
 
-	for (uint32_t i = 0; i < rp->lane_count; i++) {
-		redis_mux_t *l = rp->lanes[i];
-		if (l == NULL || l->connecting) {
-			continue;
+		for (uint32_t i = 0; i < rp->lane_count; i++) {
+			redis_mux_t *l = rp->lanes[i];
+			if (l == NULL) {
+				continue;
+			}
+			if (l->connecting) {
+				connecting = true;
+				continue;
+			}
+
+			if (!l->dead && redis_mux_lane_idle_and_closed(l)) {
+				redis_mux_lane_kill(l);
+			}
+
+			if (l->dead) {
+				if (revive == NULL && now >= l->retry_at) {
+					revive = l;
+				}
+				continue;
+			}
+
+			if (best == NULL || l->in_flight < best->in_flight) {
+				best = l;
+			}
 		}
 
-		if (l->dead) {
-			if (revive == NULL && now >= l->retry_at) {
-				revive = l;
+		if (revive != NULL) {
+			const bool reconnected = redis_mux_lane_reconnect(rp, revive);
+			redis_mux_wait_notify(rp);
+
+			if (reconnected) {
+				return revive;
+			}
+
+			/* The connect suspended: the caller may have been cancelled, and `best`
+			 * may have dropped meanwhile. */
+			if (redis_pool_exception_is_cancellation(EG(exception))) {
+				return NULL;
+			}
+			if (best == NULL || best->dead) {
+				return NULL;
+			}
+
+			/* A handshake error (AUTH/SELECT read failure) concerns the dead lane only. */
+			zend_clear_exception();
+			return best;
+		}
+
+		if (best != NULL) {
+			return best;
+		}
+
+		if (connecting) {
+			if (redis_pool_exception_is_cancellation(EG(exception)) || !redis_mux_wait_for_change(rp)) {
+				return NULL;
 			}
 			continue;
 		}
 
-		if (best == NULL || l->in_flight < best->in_flight) {
-			best = l;
-		}
-	}
-
-	if (revive == NULL) {
-		return best;
-	}
-
-	if (redis_mux_lane_reconnect(rp, revive)) {
-		return revive;
-	}
-
-	/* The connect suspended: the caller may have been cancelled, and `best`
-	 * may have dropped meanwhile. */
-	if (redis_pool_exception_is_cancellation(EG(exception)) || best == NULL || best->dead) {
 		return NULL;
 	}
-
-	/* A handshake error (AUTH/SELECT read failure) concerns the dead lane only. */
-	zend_clear_exception();
-	return best;
 }
 
 /* Materialize a framed reply into return_value by feeding it to the ordinary

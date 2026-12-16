@@ -436,11 +436,13 @@ coroutine cold-starting at once saw an empty slot, each opened its own socket, a
 all but the last leaked (`2·(N-1)` lanes), also defeating "live connections ==
 mux". Eager construction removes the race by construction.
 
-The command path therefore never connects and never suspends to connect. A sender
-does no socket I/O at all: it queues its command (`out_buf` + a waiter in the
-lane's FIFO) and arms the poll (`redis_mux_update_poll`); if the lane is already
-being serviced, the arm is a no-op and the sender just leaves the command in the
-queue. The reactor callback (`redis_mux_io`) owns every `send`/`recv`.
+A sender does no socket I/O of its own: it queues its command (`out_buf` + a
+waiter in the lane's FIFO) and arms the poll (`redis_mux_update_poll`); if the
+lane is already being serviced, the arm is a no-op and the sender just leaves
+the command in the queue. The reactor callback (`redis_mux_io`) owns every
+`send`/`recv`. A dropped lane is reconnected by `redis_mux_pick`; that connect
+suspends the picker, while other pickers park on a trigger until the attempt
+finishes rather than failing because every lane is momentarily connecting.
 
 A lane dropped mid-flight (`recv` returns 0 / hard error) is killed
 (`redis_mux_lane_kill`): the poll is stopped, every still-pending sender is woken
@@ -448,7 +450,10 @@ to throw "Connection lost" (each frees its own waiter), the FIFO and both buffer
 are emptied, and the socket is closed. The lane is now dead; its `RedisSock`
 stays, without a stream, for senders that parse a reply delivered before the
 drop. `redis_mux_pick` reconnects a dead lane on a later command (§9b) —
-failures surface as exceptions, never as a hang.
+failures surface as exceptions, never as a hang. An idle lane has no armed poll,
+so a peer close while it is idle is noticed by a non-blocking peek when the next
+command picks it: the lane is marked dead and reconnected before that command is
+written, rather than failing the first command after an idle timeout.
 
 ---
 
@@ -594,12 +599,14 @@ multiplex path ships or as profiling dictates:
 
 5. **Plain TCP only.** The pump reads via raw `recv(MSG_DONTWAIT)`, bypassing the
    stream filters — TLS on a mux lane is not supported in v0.
-6. **Broken-lane recovery is lazy.** A dropped lane is killed and its pending
-   commands fail with "Connection lost" (§5.7). The next command that picks the
-   lane reconnects it, suspending for the connect; one dead lane per pick, and a
-   lane whose reconnect failed waits 1 s before the next attempt. A lane that
-   drops while idle is noticed only by the next command written to it, which
-   fails: READABLE is armed only while replies are pending.
+6. **Broken-lane recovery is lazy, but heals idle drops.** A lane dropped
+   mid-flight is killed and its pending commands fail with "Connection lost"
+   (§5.7). The next command that picks the lane reconnects it, suspending for the
+   connect; one dead lane per pick, and a lane whose reconnect failed waits 1 s
+   before the next attempt. An idle lane has no armed poll, so `redis_mux_pick`
+   peeks its socket before writing: a peer close is detected and the lane is
+   reconnected before the command is sent. Concurrent pickers wait on a trigger
+   while lanes are reconnecting, then re-scan the lanes.
 
 ---
 
