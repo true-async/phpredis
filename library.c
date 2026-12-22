@@ -370,6 +370,16 @@ read_mbulk_header(RedisSock *redis_sock, int *nelem)
     return SUCCESS;
 }
 
+/* Report failed I/O, unless a cancellation interrupted it: wrapped into a
+ * RedisException it would be handled, and retried, as a lost connection. */
+static void
+redis_sock_throw_io_error(const char *msg)
+{
+    if (!redis_async_is_cancelled()) {
+        REDIS_THROW_EXCEPTION(msg, 0);
+    }
+}
+
 /* The reply being read was cut short by an error, a timeout or a cancellation.
  * Its rest may still arrive and would be taken for the reply to the next
  * command, so the link is closed; in plain synchronous code it is only marked.
@@ -459,7 +469,7 @@ redis_check_eof(RedisSock *redis_sock, zend_bool no_retry, zend_bool no_throw)
     redis_sock_disconnect(redis_sock, 1, 1);
     redis_sock->status = REDIS_SOCK_STATUS_FAILED;
     if (!no_throw) {
-        REDIS_THROW_EXCEPTION( errmsg, 0);
+        redis_sock_throw_io_error(errmsg);
     }
     return -1;
 }
@@ -819,7 +829,7 @@ redis_sock_read_bulk_reply(RedisSock *redis_sock, int bytes)
     if (offset < nbytes) {
         /* Error or EOF */
         redis_sock_reply_cut(redis_sock);
-        REDIS_THROW_EXCEPTION("socket error on read socket", 0);
+        redis_sock_throw_io_error("socket error on read socket");
         efree(reply);
         return NULL;
     }
@@ -4558,7 +4568,7 @@ redis_sock_gets(RedisSock *redis_sock, char *buf, int buf_size, size_t *line_siz
         redis_sock_disconnect(redis_sock, 1, 1);
 
         // Throw a read error exception
-        REDIS_THROW_EXCEPTION(buf, 0);
+        redis_sock_throw_io_error(buf);
         return FAILURE;
     }
 
@@ -4586,7 +4596,7 @@ redis_read_reply_type(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type,
     // Attempt to read the reply-type byte
     if((*reply_type = redis_sock_getc(redis_sock)) == EOF) {
         redis_sock_reply_cut(redis_sock);
-        REDIS_THROW_EXCEPTION( "socket error on read socket", 0);
+        redis_sock_throw_io_error("socket error on read socket");
         return -1;
     }
 
@@ -4602,7 +4612,7 @@ redis_read_reply_type(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type,
         if (redis_sock_get_line(redis_sock, inbuf, sizeof(inbuf), &nread) == NULL) {
             redis_sock_reply_cut(redis_sock);
             if (redis_sock_is_async(redis_sock)) {
-                REDIS_THROW_EXCEPTION("socket error on read socket", 0);
+                redis_sock_throw_io_error("socket error on read socket");
             }
             return -1;
         }
@@ -4680,8 +4690,7 @@ redis_read_multibulk_recursive(RedisSock *redis_sock, long long elements, int st
         if(redis_read_reply_type(redis_sock, &reply_type, &reply_info
                                 ) < 0)
         {
-            zend_throw_exception_ex(redis_exception_ce, 0,
-                "protocol error, couldn't parse MULTI-BULK response\n");
+            redis_sock_throw_io_error("protocol error, couldn't parse MULTI-BULK response\n");
             return FAILURE;
         }
 

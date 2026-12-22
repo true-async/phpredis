@@ -12,6 +12,8 @@ and PhpRedis adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - A connection whose reply was cut short by a cancellation, a read timeout or an
   error is closed and never serves the next command. Cancelling a coroutine
   inside a bulk reply no longer loops forever.
+- A coroutine cancelled while a reply is read gets the cancellation itself, not a
+  RedisException with the cancellation as its previous.
 
 # [6.3.0RC1] - 2025-10-15 ([GitHub](https://github.com/phpredis/phpredis/releases/tag/6.3.0RC1), [PECL](https://pecl.php.net/package/redis/6.3.0RC1))
 

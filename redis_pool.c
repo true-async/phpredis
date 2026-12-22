@@ -131,6 +131,36 @@ bool redis_sock_is_async(const RedisSock *sock)
 	return sock->pooled || (coro != NULL && !ZEND_COROUTINE_IS_MAIN(coro));
 }
 
+/* True if the exception ends the coroutine's work or wraps one that does: a
+ * cancellation, exit(), or whatever object the coroutine was cancelled with (an
+ * HTTP server cancels a handler whose client left with its own exception). */
+static bool redis_pool_exception_is_cancellation(zend_object *ex)
+{
+	const zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+	const bool cancelled = coro != NULL && ZEND_COROUTINE_IS_CANCELLED(coro);
+
+	while (ex != NULL) {
+		if (zend_is_unwind_exit(ex) || zend_is_graceful_exit(ex)
+			|| instanceof_function(ex->ce, zend_ce_cancellation)
+			|| (cancelled && !instanceof_function(ex->ce, redis_exception_ce))) {
+			return true;
+		}
+
+		zval rv;
+		zval *previous = zend_read_property_ex(zend_get_exception_base(ex), ex,
+			ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
+		ex = Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
+	}
+
+	return false;
+}
+
+bool redis_async_is_cancelled(void)
+{
+	return UNEXPECTED(EG(exception) != NULL) && ZEND_ASYNC_CURRENT_COROUTINE != NULL
+		&& redis_pool_exception_is_cancellation(EG(exception));
+}
+
 /* Copy the setOption() state (serializer, compression, prefix, ...) from the
  * template socket onto a pooled connection. */
 static void redis_pool_copy_opts(const RedisSock *tpl, RedisSock *dst)
@@ -709,24 +739,6 @@ static redis_mux_t *redis_mux_lane_open(redis_async_pool *rp)
 	}
 
 	return lane;
-}
-
-/* True if the exception is a cancellation or wraps one: a read interrupted by
- * cancelling the coroutine surfaces as a RedisException whose previous is it. */
-static bool redis_pool_exception_is_cancellation(zend_object *ex)
-{
-	while (ex != NULL) {
-		if (instanceof_function(ex->ce, zend_ce_cancellation)) {
-			return true;
-		}
-
-		zval rv;
-		zval *previous = zend_read_property_ex(zend_get_exception_base(ex), ex,
-			ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
-		ex = Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
-	}
-
-	return false;
 }
 
 /* Reconnect a dead lane. The connect suspends the calling coroutine, so the

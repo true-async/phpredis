@@ -16,6 +16,10 @@
  * main coroutine from its first file or network wait on. */
 bool redis_sock_is_async(const RedisSock *sock);
 
+/* True when a pending cancellation of the current coroutine interrupted the I/O:
+ * the caller must see it as it is, not wrapped into a RedisException. */
+bool redis_async_is_cancelled(void);
+
 /*
  * Create a pool from constructor options.
  * If `opts` carries an enabled 'pool' key, builds the async pool, copies the
