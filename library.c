@@ -439,8 +439,14 @@ redis_check_eof(RedisSock *redis_sock, zend_bool no_retry, zend_bool no_throw)
             }
             /* Sleep based on our backoff algorithm */
             zend_ulong delay = redis_backoff_compute(&redis_sock->backoff, retry_index);
-            if (delay != 0)
+            /* A pooled connection sits idle until the peer closes it: that is no
+             * sign of trouble, so the first attempt is made at once. */
+            if (redis_sock->pooled && retry_index == 0)
+                delay = 0;
+            if (delay != 0 && !redis_async_sleep(delay))
                 usleep(delay);
+            if (redis_async_is_cancelled())
+                break;
 
             /* reconnect */
             if (redis_sock_connect(redis_sock) == 0) {
@@ -463,10 +469,16 @@ redis_check_eof(RedisSock *redis_sock, zend_bool no_retry, zend_bool no_throw)
                     return 0;
                 }
             }
+            if (redis_async_is_cancelled())
+                break;
         }
     }
     /* close stream and mark socket as failed */
     redis_sock_disconnect(redis_sock, 1, 1);
+    /* A cancelled reconnect says nothing about the server: the next command may
+     * connect again. */
+    if (redis_async_is_cancelled())
+        return -1;
     redis_sock->status = REDIS_SOCK_STATUS_FAILED;
     if (!no_throw) {
         redis_sock_throw_io_error(errmsg);

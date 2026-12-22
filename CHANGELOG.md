@@ -20,6 +20,8 @@ and PhpRedis adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   every command on a multiplex lane.
 - `read_timeout` applies to a reply awaited on a multiplex lane; the silent lane is
   dropped and reconnected.
+- The reconnect backoff suspends the coroutine that reconnects instead of freezing
+  the whole worker; a pooled connection closed while idle is reconnected at once.
 
 # [6.3.0RC1] - 2025-10-15 ([GitHub](https://github.com/phpredis/phpredis/releases/tag/6.3.0RC1), [PECL](https://pecl.php.net/package/redis/6.3.0RC1))
 

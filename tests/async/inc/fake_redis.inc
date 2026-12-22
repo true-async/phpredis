@@ -40,12 +40,15 @@ class FakeRedis
         });
     }
 
-    /* The script does not end while a client left open keeps a connection waiting. */
+    /* Closes the port, so later connects are refused. The script does not end
+     * while a client left open keeps a connection waiting. */
     public function stop(): void
     {
         foreach ($this->coroutines as $coroutine) {
             $coroutine->cancel();
         }
+        Async\delay(1);
+        fclose($this->listener);
     }
 
     /* A pooled client of this server. */

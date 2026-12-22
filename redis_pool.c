@@ -165,6 +165,25 @@ bool redis_async_is_cancelled(void)
 		&& redis_pool_exception_is_cancellation(EG(exception));
 }
 
+bool redis_async_sleep(zend_ulong usec)
+{
+	zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	/* A coroutine that is unwinding, or has an exception pending, must not park. */
+	if (coro == NULL || ZEND_ASYNC_IS_SCHEDULER_CONTEXT || EG(exception) != NULL
+		|| ZEND_COROUTINE_IS_BAILOUT(coro) || ZEND_COROUTINE_IS_FINISHED(coro)) {
+		return false;
+	}
+
+	zend_async_waker_new_with_timeout(coro, (usec + 999) / 1000, NULL);
+	if (EXPECTED(EG(exception) == NULL)) {
+		ZEND_ASYNC_SUSPEND();
+	}
+	zend_async_waker_clean(coro);
+
+	return true;
+}
+
 /* Copy the setOption() state (serializer, compression, prefix, ...) from the
  * template socket onto a pooled connection. */
 static void redis_pool_copy_opts(const RedisSock *tpl, RedisSock *dst)

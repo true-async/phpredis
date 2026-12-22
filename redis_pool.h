@@ -20,6 +20,11 @@ bool redis_sock_is_async(const RedisSock *sock);
  * the caller must see it as it is, not wrapped into a RedisException. */
 bool redis_async_is_cancelled(void);
 
+/* Suspend the current coroutine for `usec` microseconds, so the other ones keep
+ * running. Returns false when the caller cannot suspend and must sleep itself.
+ * A cancellation ends the wait early: check redis_async_is_cancelled(). */
+bool redis_async_sleep(zend_ulong usec);
+
 /*
  * Create a pool from constructor options.
  * If `opts` carries an enabled 'pool' key, builds the async pool, copies the
