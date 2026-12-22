@@ -448,7 +448,8 @@ the command in the queue. The reactor callback (`redis_mux_io`) owns every
 suspends the picker, while other pickers park on a trigger until the attempt
 finishes rather than failing because every lane is momentarily connecting.
 
-A lane dropped mid-flight (`recv` returns 0 / hard error) is killed
+A lane dropped mid-flight (`recv` returns 0, a hard `send`/`recv` error, or a
+poll error such as a reset) delivers the replies that already arrived and is killed
 (`redis_mux_lane_kill`): the poll is stopped, every still-pending sender is woken
 to throw "Connection lost" (each frees its own waiter), the FIFO and both buffers
 are emptied, and the socket is closed. The lane is now dead; its `RedisSock`

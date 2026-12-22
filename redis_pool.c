@@ -546,19 +546,22 @@ static void redis_mux_update_poll(redis_mux_t *lane)
 }
 
 /* Send as much of out_buf as the socket accepts right now (non-blocking, never
- * parks). Any leftover stays buffered for the WRITABLE drain. */
-static void redis_mux_flush(redis_mux_t *lane)
+ * parks). Any leftover stays buffered for the WRITABLE drain. Returns false on a
+ * hard error: the socket will never accept the rest. */
+static bool redis_mux_flush(redis_mux_t *lane)
 {
 	while (lane->out_buf.len > 0) {
 		const ssize_t n = send(lane->fd, lane->out_buf.c, lane->out_buf.len, MSG_DONTWAIT | MSG_NOSIGNAL);
 		if (n <= 0) {
-			break;   /* EAGAIN/error: retry when the socket is writable again */
+			return n == 0 || REDIS_WOULD_BLOCK();
 		}
 		if ((size_t)n < lane->out_buf.len) {
 			memmove(lane->out_buf.c, lane->out_buf.c + (size_t)n, lane->out_buf.len - (size_t)n);
 		}
 		lane->out_buf.len -= (size_t)n;
 	}
+
+	return true;
 }
 
 /* A lane's connection dropped (peer close or hard error): stop the poll, fail
@@ -684,13 +687,24 @@ static void redis_mux_io(zend_async_event_t *event, zend_async_event_callback_t 
 	redis_mux_t *lane = *(redis_mux_t **)((char *)event + event->extra_offset);
 	const async_poll_event triggered = ((zend_async_poll_event_t *)event)->triggered_events;
 
-	if (triggered & ASYNC_WRITABLE) {
-		redis_mux_flush(lane);
+	/* A reset reaches the callback as an exception with no readiness flags. The
+	 * poll would report nothing more, so the lane must be given up here. */
+	bool broken = exception != NULL || (triggered & ASYNC_DISCONNECT);
+
+	if (!broken && (triggered & ASYNC_WRITABLE)) {
+		broken = !redis_mux_flush(lane);
 	}
-	if (triggered & ASYNC_READABLE) {
+
+	/* Replies that arrived before the connection broke are still delivered. */
+	if (broken || (triggered & ASYNC_READABLE)) {
 		if (!redis_mux_drain(lane)) {
 			return;   /* lane died and was killed; do not re-arm */
 		}
+	}
+
+	if (broken) {
+		redis_mux_lane_kill(lane);
+		return;
 	}
 
 	redis_mux_update_poll(lane);
