@@ -331,8 +331,9 @@ redis_process_cmd(obj, name, cmd_cb, resp_cb):     # name == "GET"/"SELECT"/...
 `redis_cmd_is_multiplexable(name)` is a case-insensitive blocklist check
 (`kw` is upper, method tokens are lower) rejecting `MULTI/EXEC/DISCARD/WATCH/
 UNWATCH, SUBSCRIBE*/UNSUBSCRIBE*, BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOP*/
-BZMPOP, WAIT/WAITAOF, SELECT/SWAPDB, MONITOR, RESET`. The verb is the authoritative
-name (the `kw`/token the builder itself uses), so no wire re-parse and no NUL-edge.
+BZMPOP, WAIT/WAITAOF, SELECT/SWAPDB, MONITOR, RESET`, and `XREAD/XREADGROUP`
+when the built command carries `BLOCK`. The verb is the authoritative
+name (the `kw`/token the builder itself uses), so no wire re-parse of it and no NUL-edge.
 `rawCommand` never reaches here — it always takes a checkout connection. A
 coroutine that already holds a pinned checkout connection keeps using it.
 

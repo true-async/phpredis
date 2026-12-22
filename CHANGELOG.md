@@ -16,6 +16,8 @@ and PhpRedis adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   RedisException with the cancellation as its previous.
 - A reset connection under a multiplex lane fails the waiting commands and is
   reconnected, instead of hanging every command on the lane.
+- XREAD and XREADGROUP with BLOCK take a private connection instead of holding up
+  every command on a multiplex lane.
 
 # [6.3.0RC1] - 2025-10-15 ([GitHub](https://github.com/phpredis/phpredis/releases/tag/6.3.0RC1), [PECL](https://pecl.php.net/package/redis/6.3.0RC1))
 

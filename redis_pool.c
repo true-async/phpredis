@@ -281,8 +281,9 @@ static bool redis_conn_is_pinned(const redis_async_pool *rp, const RedisSock *so
  * a stateful sequence, block, or rebind the connection are excluded and must take
  * a private checkout connection instead. The name is the command verb known at
  * dispatch (the kw, or the method token) — no need to re-parse it from the wire
- * bytes; the comparison is case-insensitive (kw is upper, tokens are lower). */
-bool redis_cmd_is_multiplexable(const char *name)
+ * bytes; the comparison is case-insensitive (kw is upper, tokens are lower).
+ * The built command is looked at only for the verbs an argument makes blocking. */
+bool redis_cmd_is_multiplexable(const char *name, const char *cmd, size_t cmd_len)
 {
 	static const char *const blocklist[] = {
 		"MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
@@ -302,6 +303,11 @@ bool redis_cmd_is_multiplexable(const char *name)
 		if (strcasecmp(name, blocklist[i]) == 0) {
 			return false;
 		}
+	}
+
+	if (strcasecmp(name, "XREAD") == 0 || strcasecmp(name, "XREADGROUP") == 0) {
+		/* A key or group of that name matches too; it only costs a checkout. */
+		return php_memnstr(cmd, ZEND_STRL("$5\r\nBLOCK\r\n"), cmd + cmd_len) == NULL;
 	}
 
 	return true;
