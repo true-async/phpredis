@@ -343,6 +343,9 @@ typedef struct {
     uint8_t             flags;
     uint32_t            opt_gen;     /* pool: template option generation this conn carries */
     uint32_t            subscribe_depth; /* subscribe loops reading this conn: it must outlive them */
+    zend_bool           pooled;      /* owned by a connection pool, idle between commands */
+    zend_bool           out_of_sync; /* a read or write was cut short: the next bytes on the wire
+                                        belong to an unfinished reply or command */
 } RedisSock;
 /* }}} */
 

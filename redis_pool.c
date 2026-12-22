@@ -124,6 +124,13 @@ struct _redis_async_pool {
 	uint32_t           opt_gen;         /* bumped by setOption(); conns re-sync lazily */
 };
 
+bool redis_sock_is_async(const RedisSock *sock)
+{
+	const zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	return sock->pooled || (coro != NULL && !ZEND_COROUTINE_IS_MAIN(coro));
+}
+
 /* Copy the setOption() state (serializer, compression, prefix, ...) from the
  * template socket onto a pooled connection. */
 static void redis_pool_copy_opts(const RedisSock *tpl, RedisSock *dst)
@@ -410,6 +417,8 @@ static RedisSock *redis_pool_connect(const redis_async_pool *rp)
 	if (sock == NULL) {
 		return NULL;
 	}
+
+	sock->pooled = 1;
 
 	if (rp->opts != NULL && redis_sock_configure(sock, rp->opts) != SUCCESS) {
 		redis_pool_free_conn(sock);
@@ -1106,16 +1115,20 @@ static void redis_pool_destructor(zend_async_pool_t *pool, zval *resource)
 	redis_pool_free_conn(Z_PTR_P(resource));
 }
 
+/* A link that cannot serve another command: its socket is gone (a failed
+ * command, a lost connection, or close()), or a read or write on it was cut
+ * short and the wire is out of sync. Its MULTI/WATCH state pins nothing any more. */
+static bool redis_pool_conn_is_dead(const RedisSock *sock)
+{
+	return sock->stream == NULL || sock->status == REDIS_SOCK_STATUS_FAILED || sock->out_of_sync;
+}
+
 /* Healthcheck: cheap liveness probe. */
 static bool redis_pool_healthcheck(zend_async_pool_t *pool, zval *resource)
 {
 	RedisSock *sock = Z_PTR_P(resource);
 
-	if (UNEXPECTED(sock == NULL || sock->stream == NULL)) {
-		return false;
-	}
-
-	if (sock->status == REDIS_SOCK_STATUS_FAILED) {
+	if (UNEXPECTED(sock == NULL || redis_pool_conn_is_dead(sock))) {
 		return false;
 	}
 
@@ -1127,11 +1140,11 @@ static bool redis_pool_before_acquire(zend_async_pool_t *pool, zval *resource)
 {
 	RedisSock *sock = Z_PTR_P(resource);
 
-	return sock != NULL && sock->stream != NULL
-		&& sock->status != REDIS_SOCK_STATUS_FAILED;
+	return sock != NULL && !redis_pool_conn_is_dead(sock);
 }
 
-/* Before release: recycle only clean, atomic connections on the default DB.
+/* Before release: recycle only clean, atomic connections on the default DB
+ * whose last reply was read to its end.
  * Anything still stateful is dropped rather than leak state to the next
  * borrower. The pin predicate normally prevents reaching here dirty — this is
  * the force-release safety net (coroutine finalized mid-sequence). */
@@ -1140,7 +1153,13 @@ static bool redis_pool_before_release(zend_async_pool_t *pool, zval *resource)
 	const redis_async_pool *rp = (const redis_async_pool *)pool->user_data;
 	RedisSock *sock = Z_PTR_P(resource);
 
-	if (sock == NULL || sock->stream == NULL || sock->status == REDIS_SOCK_STATUS_FAILED) {
+	if (sock == NULL || redis_pool_conn_is_dead(sock)) {
+		return false;
+	}
+
+	/* A parser that gave up on a reply it did not expect leaves the rest in the
+	 * buffer, where the next borrower would read it as its own reply. */
+	if (sock->stream->readpos < sock->stream->writepos) {
 		return false;
 	}
 
@@ -1346,13 +1365,6 @@ void redis_pool_destroy(redis_object *redis)
 
 	efree(rp);
 	redis->pool = NULL;
-}
-
-/* A link whose socket is gone: a failed command, a lost connection, or close().
- * Its MULTI/WATCH state died with the socket, so it pins nothing any more. */
-static bool redis_pool_conn_is_dead(const RedisSock *sock)
-{
-	return sock->stream == NULL || sock->status == REDIS_SOCK_STATUS_FAILED;
 }
 
 /* Return a dead link to the pool, which destroys it in before_release. The DB

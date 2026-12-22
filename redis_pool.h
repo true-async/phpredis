@@ -10,6 +10,12 @@
 
 /* redis_pool is forward-declared in common.h (attached to redis_object). */
 
+/* True when a read on this connection may be cancelled or its owner be one of
+ * several: a pooled connection, or any connection used in a spawned coroutine.
+ * Plain synchronous code is not that, although the runtime runs a script in a
+ * main coroutine from its first file or network wait on. */
+bool redis_sock_is_async(const RedisSock *sock);
+
 /*
  * Create a pool from constructor options.
  * If `opts` carries an enabled 'pool' key, builds the async pool, copies the

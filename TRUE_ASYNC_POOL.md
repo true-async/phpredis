@@ -246,6 +246,10 @@ binding.
 - `before_release` → recycle only clean, atomic, default-DB connections; drop
   anything still stateful rather than leak state to the next borrower (force-
   release safety net; the pin predicate normally prevents reaching here dirty).
+  A connection whose last reply was not read to its end (`out_of_sync`, or bytes
+  left in the stream buffer) is dropped too: the rest of that reply would answer
+  the next borrower's command. The read failure itself already
+  closes the socket (`redis_sock_reply_cut`); this is the second line.
 
 ### 4.6 Connection-scoped state correctness
 

@@ -6,6 +6,7 @@
 
 #include "common.h"
 #include "php_network.h"
+#include "Zend/zend_async_API.h"
 #include <sys/types.h>
 
 #ifdef HAVE_REDIS_IGBINARY
@@ -369,6 +370,19 @@ read_mbulk_header(RedisSock *redis_sock, int *nelem)
     return SUCCESS;
 }
 
+/* The reply being read was cut short by an error, a timeout or a cancellation.
+ * Its rest may still arrive and would be taken for the reply to the next
+ * command, so the link is closed; in plain synchronous code it is only marked.
+ * The mode is kept: EXEC still walks its callbacks and resets it. */
+static void
+redis_sock_reply_cut(RedisSock *redis_sock)
+{
+    redis_sock->out_of_sync = 1;
+    if (redis_sock_is_async(redis_sock)) {
+        redis_sock_disconnect(redis_sock, 1, 0);
+    }
+}
+
 PHP_REDIS_API int
 redis_check_eof(RedisSock *redis_sock, zend_bool no_retry, zend_bool no_throw)
 {
@@ -376,7 +390,9 @@ redis_check_eof(RedisSock *redis_sock, zend_bool no_retry, zend_bool no_throw)
     char *errmsg;
 
     if (!redis_sock || !redis_sock->stream || redis_sock->status == REDIS_SOCK_STATUS_FAILED) {
-        if (!no_throw) {
+        /* The rest of a cut multibulk ends here once per element: the exception
+         * that cut it is the one to report. */
+        if (!no_throw && !(EG(exception) != NULL && redis_sock && redis_sock_is_async(redis_sock))) {
             REDIS_THROW_EXCEPTION( "Connection closed", 0);
         }
         return -1;
@@ -465,6 +481,8 @@ redis_sock_read_scan_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
             if (redis_sock_gets(redis_sock, err, sizeof(err), &errlen) == 0) {
                 redis_sock_set_err(redis_sock, err, errlen);
             }
+        } else {
+            redis_sock->out_of_sync = 1;
         }
 
         return -1;
@@ -474,6 +492,7 @@ redis_sock_read_scan_reply(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
     if(redis_read_reply_type(redis_sock, &reply_type, &reply_info)<0
        || reply_type != TYPE_BULK)
     {
+        redis_sock->out_of_sync = 1;
         return -1;
     }
 
@@ -788,12 +807,18 @@ redis_sock_read_bulk_reply(RedisSock *redis_sock, int bytes)
         if (got < 0 || (got == 0 && php_stream_eof(redis_sock->stream)))
             break;
 
+        /* The async runtime does not wait for data with an exception pending:
+         * every further read would return 0 at once, forever. */
+        if (got == 0 && EG(exception) != NULL && ZEND_ASYNC_IS_ACTIVE)
+            break;
+
         offset += got;
     }
 
     /* Protect against reading too few bytes */
     if (offset < nbytes) {
         /* Error or EOF */
+        redis_sock_reply_cut(redis_sock);
         REDIS_THROW_EXCEPTION("socket error on read socket", 0);
         efree(reply);
         return NULL;
@@ -3499,6 +3524,8 @@ PHP_REDIS_API int redis_sock_connect(RedisSock *redis_sock)
 
     if (p) p->nb_active++;
 
+    redis_sock->out_of_sync = 0;
+
     /* Attempt to set TCP_NODELAY/TCP_KEEPALIVE if we're not using a unix socket. */
     if (!usocket) {
         php_netstream_data_t *sock = (php_netstream_data_t*)redis_sock->stream->abstract;
@@ -4558,6 +4585,7 @@ redis_read_reply_type(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type,
 
     // Attempt to read the reply-type byte
     if((*reply_type = redis_sock_getc(redis_sock)) == EOF) {
+        redis_sock_reply_cut(redis_sock);
         REDIS_THROW_EXCEPTION( "socket error on read socket", 0);
         return -1;
     }
@@ -4572,6 +4600,10 @@ redis_read_reply_type(RedisSock *redis_sock, REDIS_REPLY_TYPE *reply_type,
 
         /* Read up to our newline */
         if (redis_sock_get_line(redis_sock, inbuf, sizeof(inbuf), &nread) == NULL) {
+            redis_sock_reply_cut(redis_sock);
+            if (redis_sock_is_async(redis_sock)) {
+                REDIS_THROW_EXCEPTION("socket error on read socket", 0);
+            }
             return -1;
         }
 
@@ -4599,6 +4631,7 @@ redis_read_variant_line(RedisSock *redis_sock, REDIS_REPLY_TYPE reply_type,
 
     /* Attempt to read our single line reply */
     if(redis_sock_gets(redis_sock, inbuf, sizeof(inbuf), &len) < 0) {
+        ZVAL_FALSE(z_ret);
         return -1;
     }
 
@@ -4681,7 +4714,8 @@ redis_read_multibulk_recursive(RedisSock *redis_sock, long long elements, int st
                 }
                 break;
             default:
-                // Stop the compiler from whinging
+                /* Unknown type: its payload stays unread */
+                redis_sock->out_of_sync = 1;
                 break;
         }
 
@@ -4732,6 +4766,7 @@ variant_reply_generic(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock,
             }
             break;
         default:
+            redis_sock->out_of_sync = 1;
             zend_throw_exception_ex(redis_exception_ce, 0,
                 "protocol error, got '%c' as reply-type byte\n", reply_type);
             return FAILURE;
