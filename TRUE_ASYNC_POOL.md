@@ -455,7 +455,9 @@ poll error such as a reset) delivers the replies that already arrived and is kil
 to throw "Connection lost" (each frees its own waiter), the FIFO and both buffers
 are emptied, and the socket is closed. The lane is now dead; its `RedisSock`
 stays, without a stream, for senders that parse a reply delivered before the
-drop. `redis_mux_pick` reconnects a dead lane on a later command (§9b) —
+drop. A lane that receives nothing for `read_timeout` while a sender waits is
+killed the same way: that sender throws "read error on connection", the others
+"Connection lost". `redis_mux_pick` reconnects a dead lane on a later command (§9b) —
 failures surface as exceptions, never as a hang. An idle lane has no armed poll,
 so a peer close while it is idle is noticed by a non-blocking peek when the next
 command picks it: the lane is marked dead and reconnected before that command is

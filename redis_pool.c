@@ -72,6 +72,8 @@ typedef struct _redis_mux_waiter {
 	                                       here on the sender alone owns the node and the
 	                                       future's ref, whatever woke it */
 	bool                      lane_failed;/* detached because the lane dropped: sender throws */
+	zend_hrtime_t             sent_at;  /* when the command left out_buf (queued, until then), ns */
+	bool                      timed_out; /* no reply within read_timeout: sender dropped the lane */
 } redis_mux_waiter_t;
 
 /*
@@ -99,8 +101,10 @@ typedef struct _redis_mux {
 	bool              dead;             /* connection dropped; reconnected on pick */
 	bool              connecting;       /* a picker is parked reconnecting it; others skip it */
 	zend_hrtime_t     retry_at;         /* earliest reconnect attempt after a failed one, ns */
+	zend_hrtime_t     last_recv;        /* when bytes last arrived, ns; read_timeout runs from it */
 	php_socket_t      fd;               /* cached socket fd (non-blocking send/recv) */
 	redis_mux_waiter_t *head, *tail;    /* in-flight FIFO; order == reply order */
+	redis_mux_waiter_t *unsent;         /* first waiter whose command is still in out_buf */
 	uint32_t          in_flight;        /* pending replies; drives lane selection */
 	zend_async_poll_event_t *poll_ev;   /* one combined watch: READABLE while in-flight,
 	                                       WRITABLE while out_buf has unsent bytes. A single
@@ -567,6 +571,14 @@ static bool redis_mux_flush(redis_mux_t *lane)
 		lane->out_buf.len -= (size_t)n;
 	}
 
+	if (lane->unsent != NULL) {
+		const zend_hrtime_t now = zend_hrtime();
+		for (redis_mux_waiter_t *w = lane->unsent; w != NULL; w = w->next) {
+			w->sent_at = now;
+		}
+		lane->unsent = NULL;
+	}
+
 	return true;
 }
 
@@ -605,6 +617,7 @@ static void redis_mux_lane_kill(redis_mux_t *lane)
 
 	lane->head = NULL;
 	lane->tail = NULL;
+	lane->unsent = NULL;
 	lane->in_flight = 0;
 	lane->out_buf.len = 0;
 	lane->in_buf.len = 0;
@@ -624,6 +637,7 @@ static bool redis_mux_drain(redis_mux_t *lane)
 	for (;;) {
 		const ssize_t n = recv(lane->fd, tmp, sizeof(tmp), MSG_DONTWAIT);
 		if (n > 0) {
+			lane->last_recv = zend_hrtime();
 			smart_string_appendl(&lane->in_buf, tmp, (size_t)n);
 			if ((size_t)n < sizeof(tmp)) {
 				break;
@@ -649,6 +663,9 @@ static bool redis_mux_drain(redis_mux_t *lane)
 		lane->head = w->next;
 		if (lane->head == NULL) {
 			lane->tail = NULL;
+		}
+		if (UNEXPECTED(lane->unsent == w)) {
+			lane->unsent = w->next;
 		}
 		lane->in_flight--;
 
@@ -1007,21 +1024,54 @@ static void redis_mux_materialize(redis_mux_t *lane, zend_string *frame,
  * (waker->result) — we read it there, not from future->result. resume_when
  * borrows the future; waker_clean releases that borrow and the result. The
  * future's own ref is owned by the waiter and released by the pump.
+ * read_timeout means what it does for a stream read: no byte arrived for that
+ * long since the command was sent (the pump sends it later than it is queued,
+ * much later in a busy worker). Replies come in order, so on a lane that still
+ * receives this one gets closer; a silent lane is stalled for every sender and is
+ * dropped, as a private connection is after a read timeout.
  * Returns true on a delivered reply, false if it was not delivered — the sender
  * was cancelled (see w->abandoned) or the lane died (see w->lane_failed). */
-static bool redis_mux_await(redis_mux_t *lane, zend_future_t *future,
+static bool redis_mux_await(redis_mux_t *lane, redis_mux_waiter_t *w,
 	FailableResultCallback resp_cb, void *ctx, INTERNAL_FUNCTION_PARAMETERS)
 {
 	zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+	zend_future_t *future = w->future;
+	const double read_timeout = lane->sock->read_timeout;
+	const zend_hrtime_t timeout = read_timeout > 0 ? (zend_hrtime_t)(read_timeout * 1e9) : 0;
 
 	ZEND_FUTURE_SET_USED(future);
 	ZEND_FUTURE_SET_EXCEPTION_CAUGHT(future);
 
-	ZEND_ASYNC_WAKER_NEW(coro);
-	zend_async_resume_when(coro, &future->event, false,
-		zend_async_waker_callback_resolve, NULL);
+	for (;;) {
+		zend_ulong wait_ms = 0;
 
-	ZEND_ASYNC_SUSPEND();
+		if (timeout != 0) {
+			/* While the waiter is queued the lane is the one it was sent on. */
+			const zend_hrtime_t deadline = MAX(w->sent_at, lane->last_recv) + timeout;
+			const zend_hrtime_t now = zend_hrtime();
+
+			if (now >= deadline) {
+				w->timed_out = true;
+				redis_mux_lane_kill(lane);
+				return false;
+			}
+
+			/* Rounded up; the timer holds milliseconds in an unsigned int. */
+			wait_ms = (zend_ulong)MIN((deadline - now) / 1000000 + 1, (zend_hrtime_t)INT_MAX);
+		}
+
+		zend_async_waker_new_with_timeout(coro, wait_ms, NULL);
+		zend_async_resume_when(coro, &future->event, false,
+			zend_async_waker_callback_resolve, NULL);
+
+		ZEND_ASYNC_SUSPEND();
+
+		if (timeout == 0 || w->detached || EG(exception) != NULL) {
+			break;
+		}
+
+		zend_async_waker_clean(coro);
+	}
 
 	const bool delivered = EG(exception) == NULL
 		&& coro->waker != NULL
@@ -1081,6 +1131,7 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 
 	redis_mux_waiter_t *w = ecalloc(1, sizeof(*w));
 	w->future = future;
+	w->sent_at = zend_hrtime();
 
 	/* Queue the command and register the waiter in one synchronous step — no yield
 	 * between, so FIFO order == wire order. The sender does no socket I/O: it only
@@ -1091,13 +1142,16 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 		lane->head = w;
 	}
 	lane->tail = w;
+	if (lane->unsent == NULL) {
+		lane->unsent = w;
+	}
 	lane->in_flight++;
 
 	smart_string_appendl(&lane->out_buf, cmd, cmd_len);
 	efree(cmd);
 	redis_mux_update_poll(lane);
 
-	const bool delivered = redis_mux_await(lane, future, resp_cb, ctx, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+	const bool delivered = redis_mux_await(lane, w, resp_cb, ctx, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 
 	if (!w->detached) {
 		/* Cancelled before the reply arrived: the waiter is still queued. Abandon
@@ -1110,8 +1164,20 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 	/* The pump or kill took the waiter off the FIFO: the node and the future's
 	 * ref are ours, also when a cancellation woke us after the reply came. */
 	const bool lane_failed = w->lane_failed;
+	const bool timed_out = w->timed_out;
 	ZEND_ASYNC_EVENT_RELEASE(&w->future->event);
 	efree(w);
+
+	if (timed_out) {
+		const RedisSock *sock = lane->sock;
+		if (sock->port < 0) {
+			zend_throw_exception_ex(redis_exception_ce, 0, "read error on connection to %s", ZSTR_VAL(sock->host));
+		} else {
+			zend_throw_exception_ex(redis_exception_ce, 0, "read error on connection to %s:%d",
+				ZSTR_VAL(sock->host), sock->port);
+		}
+		RETURN_FALSE;
+	}
 
 	if (!delivered && lane_failed && EG(exception) == NULL) {
 		REDIS_THROW_EXCEPTION("Connection lost on a Redis pool multiplex lane", 0);
