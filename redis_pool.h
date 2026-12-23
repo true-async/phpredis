@@ -10,6 +10,21 @@
 
 /* redis_pool is forward-declared in common.h (attached to redis_object). */
 
+/* True when a read on this connection may be cancelled or its owner be one of
+ * several: a pooled connection, or any connection used in a spawned coroutine.
+ * Plain synchronous code is not that, although the runtime runs a script in a
+ * main coroutine from its first file or network wait on. */
+bool redis_sock_is_async(const RedisSock *sock);
+
+/* True when a pending cancellation of the current coroutine interrupted the I/O:
+ * the caller must see it as it is, not wrapped into a RedisException. */
+bool redis_async_is_cancelled(void);
+
+/* Suspend the current coroutine for `usec` microseconds, so the other ones keep
+ * running. Returns false when the caller cannot suspend and must sleep itself.
+ * A cancellation ends the wait early: check redis_async_is_cancelled(). */
+bool redis_async_sleep(zend_ulong usec);
+
 /*
  * Create a pool from constructor options.
  * If `opts` carries an enabled 'pool' key, builds the async pool, copies the
@@ -34,8 +49,9 @@ zend_object *redis_pool_get_wrapper(redis_object *redis);
 
 /* True when a command (by its verb — the dispatch kw or method token) may ride
  * the shared multiplexed socket; false for stateful/blocking/connection-rebinding
- * commands that must take a private checkout connection. Case-insensitive. */
-bool redis_cmd_is_multiplexable(const char *name);
+ * commands that must take a private checkout connection. Case-insensitive.
+ * `cmd` is the built command: XREAD/XREADGROUP block only when given BLOCK. */
+bool redis_cmd_is_multiplexable(const char *name, const char *cmd, size_t cmd_len);
 
 /* Length of one complete RESP reply at buf[0..len), or 0 when more bytes are
  * needed. Used by the multiplex reply pump for frame boundaries. */

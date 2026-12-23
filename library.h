@@ -2,6 +2,7 @@
 #define REDIS_LIBRARY_H
 
 #include "php_redis.h"
+#include "redis_pool.h"
 
 /* Non cluster command helper */
 #define REDIS_SPPRINTF(ret, kw, fmt, ...) \
@@ -311,6 +312,16 @@ static inline char *redis_sock_get_line(RedisSock *redis_sock, char *buf, size_t
     if (res != NULL)
         redis_sock->rxBytes += *nread;
 
+    if (UNEXPECTED(res == NULL || *nread == 0 || buf[*nread - 1] != '\n')) {
+        redis_sock->out_of_sync = 1;
+
+        /* The stream returns the bytes it has when a read is cancelled or times
+         * out: half a length would be taken for the whole one. A line cut only
+         * by the size of `buf` is still delivered. */
+        if (res != NULL && *nread + 1 < buf_size && redis_sock_is_async(redis_sock))
+            return NULL;
+    }
+
     return res;
 }
 
@@ -320,6 +331,8 @@ static inline char redis_sock_getc(RedisSock *redis_sock) {
     res = php_stream_getc(redis_sock->stream);
     if (res != EOF)
         redis_sock->rxBytes++;
+    else
+        redis_sock->out_of_sync = 1;
 
     return res;
 }
@@ -340,6 +353,8 @@ static inline ssize_t redis_sock_write_raw(RedisSock *redis_sock, const char *bu
     nwritten = php_stream_write(redis_sock->stream, buf, buf_size);
     if (nwritten > 0)
         redis_sock->txBytes += nwritten;
+    if (UNEXPECTED(nwritten < 0 || (size_t)nwritten != buf_size))
+        redis_sock->out_of_sync = 1;
 
     return nwritten;
 }

@@ -717,7 +717,7 @@ static void
 redis_pool_run_cmd(INTERNAL_FUNCTION_PARAMETERS, redis_object *obj, const char *name,
                    char *cmd, int cmd_len, FailableResultCallback resp_cb, void *ctx)
 {
-    if (redis_cmd_is_multiplexable(name)) {
+    if (redis_cmd_is_multiplexable(name, cmd, cmd_len)) {
         redis_mux_dispatch(obj, cmd, cmd_len, resp_cb, ctx, INTERNAL_FUNCTION_PARAM_PASSTHRU);
         return;
     }

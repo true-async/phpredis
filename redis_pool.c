@@ -72,6 +72,8 @@ typedef struct _redis_mux_waiter {
 	                                       here on the sender alone owns the node and the
 	                                       future's ref, whatever woke it */
 	bool                      lane_failed;/* detached because the lane dropped: sender throws */
+	zend_hrtime_t             sent_at;  /* when the command left out_buf (queued, until then), ns */
+	bool                      timed_out; /* no reply within read_timeout: sender dropped the lane */
 } redis_mux_waiter_t;
 
 /*
@@ -99,8 +101,10 @@ typedef struct _redis_mux {
 	bool              dead;             /* connection dropped; reconnected on pick */
 	bool              connecting;       /* a picker is parked reconnecting it; others skip it */
 	zend_hrtime_t     retry_at;         /* earliest reconnect attempt after a failed one, ns */
+	zend_hrtime_t     last_recv;        /* when bytes last arrived, ns; read_timeout runs from it */
 	php_socket_t      fd;               /* cached socket fd (non-blocking send/recv) */
 	redis_mux_waiter_t *head, *tail;    /* in-flight FIFO; order == reply order */
+	redis_mux_waiter_t *unsent;         /* first waiter whose command is still in out_buf */
 	uint32_t          in_flight;        /* pending replies; drives lane selection */
 	zend_async_poll_event_t *poll_ev;   /* one combined watch: READABLE while in-flight,
 	                                       WRITABLE while out_buf has unsent bytes. A single
@@ -123,6 +127,62 @@ struct _redis_async_pool {
 	RedisSock         *template_sock;   /* the object's own socket: source of setOption() state */
 	uint32_t           opt_gen;         /* bumped by setOption(); conns re-sync lazily */
 };
+
+bool redis_sock_is_async(const RedisSock *sock)
+{
+	const zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	return sock->pooled || (coro != NULL && !ZEND_COROUTINE_IS_MAIN(coro));
+}
+
+/* True if the exception ends the coroutine's work or wraps one that does: a
+ * cancellation, exit(), or whatever object the coroutine was cancelled with (an
+ * HTTP server cancels a handler whose client left with its own exception). */
+static bool redis_pool_exception_is_cancellation(zend_object *ex)
+{
+	const zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+	const bool cancelled = coro != NULL && ZEND_COROUTINE_IS_CANCELLED(coro);
+
+	while (ex != NULL) {
+		if (zend_is_unwind_exit(ex) || zend_is_graceful_exit(ex)
+			|| instanceof_function(ex->ce, zend_ce_cancellation)
+			|| (cancelled && !instanceof_function(ex->ce, redis_exception_ce))) {
+			return true;
+		}
+
+		zval rv;
+		zval *previous = zend_read_property_ex(zend_get_exception_base(ex), ex,
+			ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
+		ex = Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
+	}
+
+	return false;
+}
+
+bool redis_async_is_cancelled(void)
+{
+	return UNEXPECTED(EG(exception) != NULL) && ZEND_ASYNC_CURRENT_COROUTINE != NULL
+		&& redis_pool_exception_is_cancellation(EG(exception));
+}
+
+bool redis_async_sleep(zend_ulong usec)
+{
+	zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+
+	/* A coroutine that is unwinding, or has an exception pending, must not park. */
+	if (coro == NULL || ZEND_ASYNC_IS_SCHEDULER_CONTEXT || EG(exception) != NULL
+		|| ZEND_COROUTINE_IS_BAILOUT(coro) || ZEND_COROUTINE_IS_FINISHED(coro)) {
+		return false;
+	}
+
+	zend_async_waker_new_with_timeout(coro, (usec + 999) / 1000, NULL);
+	if (EXPECTED(EG(exception) == NULL)) {
+		ZEND_ASYNC_SUSPEND();
+	}
+	zend_async_waker_clean(coro);
+
+	return true;
+}
 
 /* Copy the setOption() state (serializer, compression, prefix, ...) from the
  * template socket onto a pooled connection. */
@@ -244,8 +304,9 @@ static bool redis_conn_is_pinned(const redis_async_pool *rp, const RedisSock *so
  * a stateful sequence, block, or rebind the connection are excluded and must take
  * a private checkout connection instead. The name is the command verb known at
  * dispatch (the kw, or the method token) — no need to re-parse it from the wire
- * bytes; the comparison is case-insensitive (kw is upper, tokens are lower). */
-bool redis_cmd_is_multiplexable(const char *name)
+ * bytes; the comparison is case-insensitive (kw is upper, tokens are lower).
+ * The built command is looked at only for the verbs an argument makes blocking. */
+bool redis_cmd_is_multiplexable(const char *name, const char *cmd, size_t cmd_len)
 {
 	static const char *const blocklist[] = {
 		"MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH",
@@ -265,6 +326,11 @@ bool redis_cmd_is_multiplexable(const char *name)
 		if (strcasecmp(name, blocklist[i]) == 0) {
 			return false;
 		}
+	}
+
+	if (strcasecmp(name, "XREAD") == 0 || strcasecmp(name, "XREADGROUP") == 0) {
+		/* A key or group of that name matches too; it only costs a checkout. */
+		return php_memnstr(cmd, ZEND_STRL("$5\r\nBLOCK\r\n"), cmd + cmd_len) == NULL;
 	}
 
 	return true;
@@ -411,6 +477,8 @@ static RedisSock *redis_pool_connect(const redis_async_pool *rp)
 		return NULL;
 	}
 
+	sock->pooled = 1;
+
 	if (rp->opts != NULL && redis_sock_configure(sock, rp->opts) != SUCCESS) {
 		redis_pool_free_conn(sock);
 		return NULL;
@@ -507,19 +575,30 @@ static void redis_mux_update_poll(redis_mux_t *lane)
 }
 
 /* Send as much of out_buf as the socket accepts right now (non-blocking, never
- * parks). Any leftover stays buffered for the WRITABLE drain. */
-static void redis_mux_flush(redis_mux_t *lane)
+ * parks). Any leftover stays buffered for the WRITABLE drain. Returns false on a
+ * hard error: the socket will never accept the rest. */
+static bool redis_mux_flush(redis_mux_t *lane)
 {
 	while (lane->out_buf.len > 0) {
 		const ssize_t n = send(lane->fd, lane->out_buf.c, lane->out_buf.len, MSG_DONTWAIT | MSG_NOSIGNAL);
 		if (n <= 0) {
-			break;   /* EAGAIN/error: retry when the socket is writable again */
+			return n == 0 || REDIS_WOULD_BLOCK();
 		}
 		if ((size_t)n < lane->out_buf.len) {
 			memmove(lane->out_buf.c, lane->out_buf.c + (size_t)n, lane->out_buf.len - (size_t)n);
 		}
 		lane->out_buf.len -= (size_t)n;
 	}
+
+	if (lane->unsent != NULL) {
+		const zend_hrtime_t now = zend_hrtime();
+		for (redis_mux_waiter_t *w = lane->unsent; w != NULL; w = w->next) {
+			w->sent_at = now;
+		}
+		lane->unsent = NULL;
+	}
+
+	return true;
 }
 
 /* A lane's connection dropped (peer close or hard error): stop the poll, fail
@@ -557,6 +636,7 @@ static void redis_mux_lane_kill(redis_mux_t *lane)
 
 	lane->head = NULL;
 	lane->tail = NULL;
+	lane->unsent = NULL;
 	lane->in_flight = 0;
 	lane->out_buf.len = 0;
 	lane->in_buf.len = 0;
@@ -576,6 +656,7 @@ static bool redis_mux_drain(redis_mux_t *lane)
 	for (;;) {
 		const ssize_t n = recv(lane->fd, tmp, sizeof(tmp), MSG_DONTWAIT);
 		if (n > 0) {
+			lane->last_recv = zend_hrtime();
 			smart_string_appendl(&lane->in_buf, tmp, (size_t)n);
 			if ((size_t)n < sizeof(tmp)) {
 				break;
@@ -601,6 +682,9 @@ static bool redis_mux_drain(redis_mux_t *lane)
 		lane->head = w->next;
 		if (lane->head == NULL) {
 			lane->tail = NULL;
+		}
+		if (UNEXPECTED(lane->unsent == w)) {
+			lane->unsent = w->next;
 		}
 		lane->in_flight--;
 
@@ -645,13 +729,24 @@ static void redis_mux_io(zend_async_event_t *event, zend_async_event_callback_t 
 	redis_mux_t *lane = *(redis_mux_t **)((char *)event + event->extra_offset);
 	const async_poll_event triggered = ((zend_async_poll_event_t *)event)->triggered_events;
 
-	if (triggered & ASYNC_WRITABLE) {
-		redis_mux_flush(lane);
+	/* A reset reaches the callback as an exception with no readiness flags. The
+	 * poll would report nothing more, so the lane must be given up here. */
+	bool broken = exception != NULL || (triggered & ASYNC_DISCONNECT);
+
+	if (!broken && (triggered & ASYNC_WRITABLE)) {
+		broken = !redis_mux_flush(lane);
 	}
-	if (triggered & ASYNC_READABLE) {
+
+	/* Replies that arrived before the connection broke are still delivered. */
+	if (broken || (triggered & ASYNC_READABLE)) {
 		if (!redis_mux_drain(lane)) {
 			return;   /* lane died and was killed; do not re-arm */
 		}
+	}
+
+	if (broken) {
+		redis_mux_lane_kill(lane);
+		return;
 	}
 
 	redis_mux_update_poll(lane);
@@ -700,24 +795,6 @@ static redis_mux_t *redis_mux_lane_open(redis_async_pool *rp)
 	}
 
 	return lane;
-}
-
-/* True if the exception is a cancellation or wraps one: a read interrupted by
- * cancelling the coroutine surfaces as a RedisException whose previous is it. */
-static bool redis_pool_exception_is_cancellation(zend_object *ex)
-{
-	while (ex != NULL) {
-		if (instanceof_function(ex->ce, zend_ce_cancellation)) {
-			return true;
-		}
-
-		zval rv;
-		zval *previous = zend_read_property_ex(zend_get_exception_base(ex), ex,
-			ZSTR_KNOWN(ZEND_STR_PREVIOUS), 1, &rv);
-		ex = Z_TYPE_P(previous) == IS_OBJECT ? Z_OBJ_P(previous) : NULL;
-	}
-
-	return false;
 }
 
 /* Reconnect a dead lane. The connect suspends the calling coroutine, so the
@@ -966,21 +1043,54 @@ static void redis_mux_materialize(redis_mux_t *lane, zend_string *frame,
  * (waker->result) — we read it there, not from future->result. resume_when
  * borrows the future; waker_clean releases that borrow and the result. The
  * future's own ref is owned by the waiter and released by the pump.
+ * read_timeout means what it does for a stream read: no byte arrived for that
+ * long since the command was sent (the pump sends it later than it is queued,
+ * much later in a busy worker). Replies come in order, so on a lane that still
+ * receives this one gets closer; a silent lane is stalled for every sender and is
+ * dropped, as a private connection is after a read timeout.
  * Returns true on a delivered reply, false if it was not delivered — the sender
  * was cancelled (see w->abandoned) or the lane died (see w->lane_failed). */
-static bool redis_mux_await(redis_mux_t *lane, zend_future_t *future,
+static bool redis_mux_await(redis_mux_t *lane, redis_mux_waiter_t *w,
 	FailableResultCallback resp_cb, void *ctx, INTERNAL_FUNCTION_PARAMETERS)
 {
 	zend_coroutine_t *coro = ZEND_ASYNC_CURRENT_COROUTINE;
+	zend_future_t *future = w->future;
+	const double read_timeout = lane->sock->read_timeout;
+	const zend_hrtime_t timeout = read_timeout > 0 ? (zend_hrtime_t)(read_timeout * 1e9) : 0;
 
 	ZEND_FUTURE_SET_USED(future);
 	ZEND_FUTURE_SET_EXCEPTION_CAUGHT(future);
 
-	ZEND_ASYNC_WAKER_NEW(coro);
-	zend_async_resume_when(coro, &future->event, false,
-		zend_async_waker_callback_resolve, NULL);
+	for (;;) {
+		zend_ulong wait_ms = 0;
 
-	ZEND_ASYNC_SUSPEND();
+		if (timeout != 0) {
+			/* While the waiter is queued the lane is the one it was sent on. */
+			const zend_hrtime_t deadline = MAX(w->sent_at, lane->last_recv) + timeout;
+			const zend_hrtime_t now = zend_hrtime();
+
+			if (now >= deadline) {
+				w->timed_out = true;
+				redis_mux_lane_kill(lane);
+				return false;
+			}
+
+			/* Rounded up; the timer holds milliseconds in an unsigned int. */
+			wait_ms = (zend_ulong)MIN((deadline - now) / 1000000 + 1, (zend_hrtime_t)INT_MAX);
+		}
+
+		zend_async_waker_new_with_timeout(coro, wait_ms, NULL);
+		zend_async_resume_when(coro, &future->event, false,
+			zend_async_waker_callback_resolve, NULL);
+
+		ZEND_ASYNC_SUSPEND();
+
+		if (timeout == 0 || w->detached || EG(exception) != NULL) {
+			break;
+		}
+
+		zend_async_waker_clean(coro);
+	}
 
 	const bool delivered = EG(exception) == NULL
 		&& coro->waker != NULL
@@ -1040,6 +1150,7 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 
 	redis_mux_waiter_t *w = ecalloc(1, sizeof(*w));
 	w->future = future;
+	w->sent_at = zend_hrtime();
 
 	/* Queue the command and register the waiter in one synchronous step — no yield
 	 * between, so FIFO order == wire order. The sender does no socket I/O: it only
@@ -1050,13 +1161,16 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 		lane->head = w;
 	}
 	lane->tail = w;
+	if (lane->unsent == NULL) {
+		lane->unsent = w;
+	}
 	lane->in_flight++;
 
 	smart_string_appendl(&lane->out_buf, cmd, cmd_len);
 	efree(cmd);
 	redis_mux_update_poll(lane);
 
-	const bool delivered = redis_mux_await(lane, future, resp_cb, ctx, INTERNAL_FUNCTION_PARAM_PASSTHRU);
+	const bool delivered = redis_mux_await(lane, w, resp_cb, ctx, INTERNAL_FUNCTION_PARAM_PASSTHRU);
 
 	if (!w->detached) {
 		/* Cancelled before the reply arrived: the waiter is still queued. Abandon
@@ -1069,8 +1183,20 @@ void redis_mux_dispatch(redis_object *redis, char *cmd, int cmd_len,
 	/* The pump or kill took the waiter off the FIFO: the node and the future's
 	 * ref are ours, also when a cancellation woke us after the reply came. */
 	const bool lane_failed = w->lane_failed;
+	const bool timed_out = w->timed_out;
 	ZEND_ASYNC_EVENT_RELEASE(&w->future->event);
 	efree(w);
+
+	if (timed_out) {
+		const RedisSock *sock = lane->sock;
+		if (sock->port < 0) {
+			zend_throw_exception_ex(redis_exception_ce, 0, "read error on connection to %s", ZSTR_VAL(sock->host));
+		} else {
+			zend_throw_exception_ex(redis_exception_ce, 0, "read error on connection to %s:%d",
+				ZSTR_VAL(sock->host), sock->port);
+		}
+		RETURN_FALSE;
+	}
 
 	if (!delivered && lane_failed && EG(exception) == NULL) {
 		REDIS_THROW_EXCEPTION("Connection lost on a Redis pool multiplex lane", 0);
@@ -1106,16 +1232,20 @@ static void redis_pool_destructor(zend_async_pool_t *pool, zval *resource)
 	redis_pool_free_conn(Z_PTR_P(resource));
 }
 
+/* A link that cannot serve another command: its socket is gone (a failed
+ * command, a lost connection, or close()), or a read or write on it was cut
+ * short and the wire is out of sync. Its MULTI/WATCH state pins nothing any more. */
+static bool redis_pool_conn_is_dead(const RedisSock *sock)
+{
+	return sock->stream == NULL || sock->status == REDIS_SOCK_STATUS_FAILED || sock->out_of_sync;
+}
+
 /* Healthcheck: cheap liveness probe. */
 static bool redis_pool_healthcheck(zend_async_pool_t *pool, zval *resource)
 {
 	RedisSock *sock = Z_PTR_P(resource);
 
-	if (UNEXPECTED(sock == NULL || sock->stream == NULL)) {
-		return false;
-	}
-
-	if (sock->status == REDIS_SOCK_STATUS_FAILED) {
+	if (UNEXPECTED(sock == NULL || redis_pool_conn_is_dead(sock))) {
 		return false;
 	}
 
@@ -1127,11 +1257,11 @@ static bool redis_pool_before_acquire(zend_async_pool_t *pool, zval *resource)
 {
 	RedisSock *sock = Z_PTR_P(resource);
 
-	return sock != NULL && sock->stream != NULL
-		&& sock->status != REDIS_SOCK_STATUS_FAILED;
+	return sock != NULL && !redis_pool_conn_is_dead(sock);
 }
 
-/* Before release: recycle only clean, atomic connections on the default DB.
+/* Before release: recycle only clean, atomic connections on the default DB
+ * whose last reply was read to its end.
  * Anything still stateful is dropped rather than leak state to the next
  * borrower. The pin predicate normally prevents reaching here dirty — this is
  * the force-release safety net (coroutine finalized mid-sequence). */
@@ -1140,7 +1270,13 @@ static bool redis_pool_before_release(zend_async_pool_t *pool, zval *resource)
 	const redis_async_pool *rp = (const redis_async_pool *)pool->user_data;
 	RedisSock *sock = Z_PTR_P(resource);
 
-	if (sock == NULL || sock->stream == NULL || sock->status == REDIS_SOCK_STATUS_FAILED) {
+	if (sock == NULL || redis_pool_conn_is_dead(sock)) {
+		return false;
+	}
+
+	/* A parser that gave up on a reply it did not expect leaves the rest in the
+	 * buffer, where the next borrower would read it as its own reply. */
+	if (sock->stream->readpos < sock->stream->writepos) {
 		return false;
 	}
 
@@ -1346,13 +1482,6 @@ void redis_pool_destroy(redis_object *redis)
 
 	efree(rp);
 	redis->pool = NULL;
-}
-
-/* A link whose socket is gone: a failed command, a lost connection, or close().
- * Its MULTI/WATCH state died with the socket, so it pins nothing any more. */
-static bool redis_pool_conn_is_dead(const RedisSock *sock)
-{
-	return sock->stream == NULL || sock->status == REDIS_SOCK_STATUS_FAILED;
 }
 
 /* Return a dead link to the pool, which destroys it in before_release. The DB

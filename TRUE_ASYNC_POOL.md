@@ -246,6 +246,10 @@ binding.
 - `before_release` → recycle only clean, atomic, default-DB connections; drop
   anything still stateful rather than leak state to the next borrower (force-
   release safety net; the pin predicate normally prevents reaching here dirty).
+  A connection whose last reply was not read to its end (`out_of_sync`, or bytes
+  left in the stream buffer) is dropped too: the rest of that reply would answer
+  the next borrower's command. The read failure itself already
+  closes the socket (`redis_sock_reply_cut`); this is the second line.
 
 ### 4.6 Connection-scoped state correctness
 
@@ -327,8 +331,9 @@ redis_process_cmd(obj, name, cmd_cb, resp_cb):     # name == "GET"/"SELECT"/...
 `redis_cmd_is_multiplexable(name)` is a case-insensitive blocklist check
 (`kw` is upper, method tokens are lower) rejecting `MULTI/EXEC/DISCARD/WATCH/
 UNWATCH, SUBSCRIBE*/UNSUBSCRIBE*, BLPOP/BRPOP/BLMOVE/BRPOPLPUSH/BLMPOP/BZPOP*/
-BZMPOP, WAIT/WAITAOF, SELECT/SWAPDB, MONITOR, RESET`. The verb is the authoritative
-name (the `kw`/token the builder itself uses), so no wire re-parse and no NUL-edge.
+BZMPOP, WAIT/WAITAOF, SELECT/SWAPDB, MONITOR, RESET`, and `XREAD/XREADGROUP`
+when the built command carries `BLOCK`. The verb is the authoritative
+name (the `kw`/token the builder itself uses), so no wire re-parse of it and no NUL-edge.
 `rawCommand` never reaches here — it always takes a checkout connection. A
 coroutine that already holds a pinned checkout connection keeps using it.
 
@@ -444,12 +449,15 @@ the command in the queue. The reactor callback (`redis_mux_io`) owns every
 suspends the picker, while other pickers park on a trigger until the attempt
 finishes rather than failing because every lane is momentarily connecting.
 
-A lane dropped mid-flight (`recv` returns 0 / hard error) is killed
+A lane dropped mid-flight (`recv` returns 0, a hard `send`/`recv` error, or a
+poll error such as a reset) delivers the replies that already arrived and is killed
 (`redis_mux_lane_kill`): the poll is stopped, every still-pending sender is woken
 to throw "Connection lost" (each frees its own waiter), the FIFO and both buffers
 are emptied, and the socket is closed. The lane is now dead; its `RedisSock`
 stays, without a stream, for senders that parse a reply delivered before the
-drop. `redis_mux_pick` reconnects a dead lane on a later command (§9b) —
+drop. A lane that receives nothing for `read_timeout` while a sender waits is
+killed the same way: that sender throws "read error on connection", the others
+"Connection lost". `redis_mux_pick` reconnects a dead lane on a later command (§9b) —
 failures surface as exceptions, never as a hang. An idle lane has no armed poll,
 so a peer close while it is idle is noticed by a non-blocking peek when the next
 command picks it: the lane is marked dead and reconnected before that command is

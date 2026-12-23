@@ -5,6 +5,24 @@ All changes to phpredis will be documented in this file.
 We're basing this format on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and PhpRedis adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+# Unreleased (TrueAsync fork)
+
+## Fixed
+
+- A connection whose reply was cut short by a cancellation, a read timeout or an
+  error is closed and never serves the next command. Cancelling a coroutine
+  inside a bulk reply no longer loops forever.
+- A coroutine cancelled while a reply is read gets the cancellation itself, not a
+  RedisException with the cancellation as its previous.
+- A reset connection under a multiplex lane fails the waiting commands and is
+  reconnected, instead of hanging every command on the lane.
+- XREAD and XREADGROUP with BLOCK take a private connection instead of holding up
+  every command on a multiplex lane.
+- `read_timeout` applies to a reply awaited on a multiplex lane; the silent lane is
+  dropped and reconnected.
+- The reconnect backoff suspends the coroutine that reconnects instead of freezing
+  the whole worker; a pooled connection closed while idle is reconnected at once.
+
 # [6.3.0RC1] - 2025-10-15 ([GitHub](https://github.com/phpredis/phpredis/releases/tag/6.3.0RC1), [PECL](https://pecl.php.net/package/redis/6.3.0RC1))
 
 This release introduces support for dozens of new commands, including hash field expiration, Valkey’s DELIFEQ, and Redis vector set operations. It also delivers numerous bug fixes and performance improvements.
