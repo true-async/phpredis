@@ -8,7 +8,7 @@
 
 class Redis {
     /**
-     * Version of the TrueAsync fork of phpredis, such as "0.8.4". phpversion('redis') is
+     * Version of the TrueAsync fork of phpredis, such as "0.8.5". phpversion('redis') is
      * upstream's version and does not change between fork releases.
      *
      * @var string
